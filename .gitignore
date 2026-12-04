@@ -1,0 +1,7 @@
+# Temporary & build artifacts
+*.pdb
+*.tmp
+*.log
+*.old
+_TestSuite.*
+IconGen.exe
