@@ -44,3 +44,7 @@ As preferências e a lista de exceções são salvas em:
 ```text
 %APPDATA%\RamOPT\settings.ini
 ```
+
+## Licença
+
+Distribuído sob a licença [MIT](LICENSE).
