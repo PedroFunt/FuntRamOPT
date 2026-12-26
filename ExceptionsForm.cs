@@ -328,18 +328,21 @@ namespace RamOPT
                 foreach (string saved in _settings.CustomExceptions)
                 {
                     if (string.IsNullOrEmpty(saved)) continue;
-                    string name = Path.GetFileName(saved.Trim());
+                    string trimmed = saved.Trim();
+                    string name = Path.GetFileName(trimmed);
                     if (string.IsNullOrEmpty(name)) continue;
                     if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                         name = name + ".exe";
 
-                    if (!map.ContainsKey(name))
+                    bool hasPath = trimmed.IndexOf('\\') >= 0 || trimmed.IndexOf('/') >= 0;
+                    string key = hasPath ? ("PATH:" + trimmed) : ("NAME:" + name);
+
+                    if (!map.ContainsKey(key))
                     {
-                        bool hasPath = saved.IndexOf('\\') >= 0 || saved.IndexOf('/') >= 0;
-                        map[name] = new AppItem
+                        map[key] = new AppItem
                         {
                             Name = name,
-                            Path = hasPath ? saved : "[SALVO EM CONFIG]",
+                            Path = hasPath ? trimmed : "[SALVO EM CONFIG]",
                             IsRunning = false,
                             IsChecked = true
                         };
@@ -372,23 +375,33 @@ namespace RamOPT
 
                     string exeName = p.Name + ".exe";
                     string fullPath = MemoryEngine.QueryProcessPathFast(p.Pid, pathBuf) ?? "";
+                    string pathKey = !string.IsNullOrEmpty(fullPath) ? ("PATH:" + fullPath) : null;
+                    string nameKey = "NAME:" + exeName;
 
-                    if (map.ContainsKey(exeName))
+                    if (pathKey != null && map.ContainsKey(pathKey))
                     {
-                        map[exeName].IsRunning = true;
-                        if (!string.IsNullOrEmpty(fullPath))
-                            map[exeName].Path = fullPath;
+                        map[pathKey].IsRunning = true;
+                    }
+                    else if (map.ContainsKey(nameKey))
+                    {
+                        map[nameKey].IsRunning = true;
+                        if (!string.IsNullOrEmpty(fullPath) && map[nameKey].Path.StartsWith("[", StringComparison.Ordinal))
+                            map[nameKey].Path = fullPath;
                     }
                     else
                     {
-                        bool isExcept = matcher.MatchesName(p.Name) || matcher.MatchesPath(fullPath);
-                        map[exeName] = new AppItem
+                        string insertKey = pathKey ?? nameKey;
+                        if (!map.ContainsKey(insertKey))
                         {
-                            Name = exeName,
-                            Path = string.IsNullOrEmpty(fullPath) ? "[PROCESSO ATIVO]" : fullPath,
-                            IsRunning = true,
-                            IsChecked = isExcept
-                        };
+                            bool isExcept = matcher.MatchesName(p.Name) || matcher.MatchesPath(fullPath);
+                            map[insertKey] = new AppItem
+                            {
+                                Name = exeName,
+                                Path = string.IsNullOrEmpty(fullPath) ? "[PROCESSO ATIVO]" : fullPath,
+                                IsRunning = true,
+                                IsChecked = isExcept
+                            };
+                        }
                     }
                 }
             }
@@ -452,8 +465,9 @@ namespace RamOPT
                     string path = ofd.FileName;
                     string name = Path.GetFileName(path);
 
-                    AppItem existing = _allItems.Find(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase) ||
-                                                           x.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+                    AppItem existing = _allItems.Find(x =>
+                        x.Path.Equals(path, StringComparison.OrdinalIgnoreCase) ||
+                        (x.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && x.Path.StartsWith("[", StringComparison.Ordinal)));
                     if (existing != null)
                     {
                         existing.IsChecked = true;

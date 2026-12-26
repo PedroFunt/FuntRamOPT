@@ -225,6 +225,7 @@ namespace RamOPT
                 if (File.Exists(path))
                 {
                     string[] lines = File.ReadAllLines(path);
+                    bool isV11Format = lines.Length > 0 && lines[0].IndexOf("v1.1", StringComparison.OrdinalIgnoreCase) >= 0;
                     foreach (string line in lines)
                     {
                         if (string.IsNullOrEmpty(line) || line.StartsWith("#") || !line.Contains("="))
@@ -271,11 +272,11 @@ namespace RamOPT
                             settings.ShowNotificationOnClean = bVal;
                         else if (key.Equals("CustomExceptions", StringComparison.OrdinalIgnoreCase))
                         {
-                            settings.CustomExceptions = ParseDelimitedList(val);
+                            settings.CustomExceptions = ParseDelimitedList(val, isV11Format);
                         }
                         else if (key.Equals("CustomNonGames", StringComparison.OrdinalIgnoreCase))
                         {
-                            settings.CustomNonGames = ParseDelimitedList(val);
+                            settings.CustomNonGames = ParseDelimitedList(val, isV11Format);
                         }
                     }
 
@@ -290,11 +291,11 @@ namespace RamOPT
             return settings;
         }
 
-        private static List<string> ParseDelimitedList(string val)
+        private static List<string> ParseDelimitedList(string val, bool isV11Format)
         {
             List<string> list = new List<string>();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            char sep = val.IndexOf('|') >= 0 ? '|' : ';'; // '|' avoids legal ';' in Windows paths; backward compatible with ';'
+            char sep = (isV11Format || val.IndexOf('|') >= 0) ? '|' : ';';
             string[] items = val.Split(new char[] { sep }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string it in items)
             {

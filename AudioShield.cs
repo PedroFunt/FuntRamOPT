@@ -21,10 +21,14 @@ namespace RamOPT
             [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
         }
 
+        // Exact vtable of IMMDevice (Activate, OpenPropertyStore, GetId, GetState)
         [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IMMDevice
         {
             [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+            [PreserveSig] int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+            [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+            [PreserveSig] int GetState(out int pdwState);
         }
 
         [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -85,13 +89,15 @@ namespace RamOPT
 
         private const int AudioSessionStateActive = 1;
         private const int eRender = 0;
+        private const int eCapture = 1;
         private const int eConsole = 0;
         private const int eCommunications = 2;
         private const int CLSCTX_ALL = 23;
 
         /// <summary>
-        /// Returns PIDs of processes actively playing audio on default Console or Communications endpoints.
-        /// Checks both AudioSessionStateActive and (when meter is available) non-silent peak > 0.0005.
+        /// Returns PIDs of processes actively outputting audio or using an active microphone (voice calls).
+        /// - Deduplicates identical Console/Communications endpoints so silent browser tabs never bypass peak filtering.
+        /// - Protects active microphone capture sessions (Discord/Teams/Zoom/OBS) even during brief pauses in speech.
         /// </summary>
         public static HashSet<int> GetActiveAudioPids()
         {
@@ -101,8 +107,17 @@ namespace RamOPT
             try
             {
                 enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
-                CollectFromRole(enumerator, eConsole, pids);
-                CollectFromRole(enumerator, eCommunications, pids);
+                HashSet<string> visitedDevices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                // 1. Primary render output: require audible peak (>= 0.0005) to ignore muted/silent browser tabs
+                CollectFromEndpoint(enumerator, eRender, eConsole, true, visitedDevices, pids);
+
+                // 2. Dedicated communications render output (only if distinct physical device from Console)
+                CollectFromEndpoint(enumerator, eRender, eCommunications, false, visitedDevices, pids);
+
+                // 3. Active microphone capture sessions (voice calls in Discord/Teams/Zoom/OBS even between words!)
+                CollectFromEndpoint(enumerator, eCapture, eCommunications, false, visitedDevices, pids);
+                CollectFromEndpoint(enumerator, eCapture, eConsole, false, visitedDevices, pids);
             }
             catch
             {
@@ -118,7 +133,13 @@ namespace RamOPT
             return pids;
         }
 
-        private static void CollectFromRole(IMMDeviceEnumerator enumerator, int role, HashSet<int> pids)
+        private static void CollectFromEndpoint(
+            IMMDeviceEnumerator enumerator,
+            int dataFlow,
+            int role,
+            bool requireAudiblePeak,
+            HashSet<string> visitedDevices,
+            HashSet<int> pids)
         {
             IMMDevice device = null;
             IAudioSessionManager2 mgr = null;
@@ -126,8 +147,15 @@ namespace RamOPT
 
             try
             {
-                if (enumerator.GetDefaultAudioEndpoint(eRender, role, out device) != 0 || device == null)
+                if (enumerator.GetDefaultAudioEndpoint(dataFlow, role, out device) != 0 || device == null)
                     return;
+
+                string devId;
+                if (device.GetId(out devId) == 0 && !string.IsNullOrEmpty(devId))
+                {
+                    if (!visitedDevices.Add(devId))
+                        return; // Same physical endpoint already scanned!
+                }
 
                 Guid iid = typeof(IAudioSessionManager2).GUID;
                 object mgrObj;
@@ -162,25 +190,23 @@ namespace RamOPT
                         if (ctrl2.GetProcessId(out pid) != 0 || pid == 0)
                             continue;
 
-                        // Check peak meter to ignore silent/muted tabs keeping an open session
                         bool hasAudibleSignal = true;
-                        try
+                        if (requireAudiblePeak)
                         {
-                            IAudioMeterInformation meter = ctrl as IAudioMeterInformation;
-                            if (meter != null)
+                            try
                             {
-                                float peak;
-                                if (meter.GetPeakValue(out peak) == 0 && peak < 0.0005f)
+                                IAudioMeterInformation meter = ctrl as IAudioMeterInformation;
+                                if (meter != null)
                                 {
-                                    // For Communications role (voice calls), protect even during brief silences between words
-                                    if (role != eCommunications)
+                                    float peak;
+                                    if (meter.GetPeakValue(out peak) == 0 && peak < 0.0005f)
                                     {
                                         hasAudibleSignal = false;
                                     }
                                 }
                             }
+                            catch { }
                         }
-                        catch { }
 
                         if (hasAudibleSignal)
                         {

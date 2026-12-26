@@ -617,10 +617,18 @@ namespace RamOPT
                 freedBytes = (double)(before.UsedBytes - after.UsedBytes);
             }
 
-            // Include reclaimed Standby bytes if Free+Zero grew even when AvailPhys stayed flat
-            if (freedBytes < 1024 * 1024 && after.FreeAndZeroBytes > before.FreeAndZeroBytes)
+            // Include reclaimed Standby bytes when Kernel Standby purge moved pages into Free+Zero
+            if (after.FreeAndZeroBytes > before.FreeAndZeroBytes)
             {
-                freedBytes = (double)(after.FreeAndZeroBytes - before.FreeAndZeroBytes);
+                double freeDelta = (double)(after.FreeAndZeroBytes - before.FreeAndZeroBytes);
+                if (kernelSuccess && freeDelta > freedBytes)
+                {
+                    freedBytes = freeDelta;
+                }
+                else if (freedBytes < 1024 * 1024)
+                {
+                    freedBytes = freeDelta;
+                }
             }
 
             double freedMB = freedBytes / (1024.0 * 1024.0);

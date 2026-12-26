@@ -25,6 +25,8 @@ namespace RamOPT
         private bool _allowRealExit = false;
         private bool _startHidden = false;
         private bool _cursorBlink = true;
+        private bool _hotkeyRegistered = false;
+        private bool _isInitialized = false;
         private ToolTip _termTip;
 
         // Event-driven foreground hook (0% CPU idle!)
@@ -110,6 +112,7 @@ namespace RamOPT
 
             RegisterGlobalHotkey();
             InstallForegroundHook();
+            _isInitialized = true;
 
             _refreshTimer = new System.Windows.Forms.Timer();
             _refreshTimer.Interval = _startHidden ? 3000 : 1500;
@@ -226,6 +229,12 @@ namespace RamOPT
                 return;
             }
             base.SetVisibleCore(value);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            RefreshRamStats();
         }
 
         private void InitializeWindow()
@@ -1080,7 +1089,7 @@ namespace RamOPT
             if (_refreshTimer != null) _refreshTimer.Interval = 3000; // Ultra-low-power tray polling!
             MemoryEngine.SelfTrimWorkingSet();
 
-            if (notify && _settings.ShowNotificationOnClean)
+            if (notify && _settings.ShowNotificationOnClean && _trayIcon != null)
             {
                 _trayIcon.ShowBalloonTip(1500, "RamOPT", "Ativo na bandeja [Ctrl+Alt+R para limpar].", ToolTipIcon.Info);
             }
@@ -1352,7 +1361,7 @@ namespace RamOPT
                                     Theme.GreenSoft);
                             }
 
-                            if (_settings.ShowNotificationOnClean)
+                            if (_settings.ShowNotificationOnClean && _trayIcon != null)
                             {
                                 string title = triggerMode == "TIMER"
                                     ? "RamOPT: Limpeza Programada"
@@ -1403,10 +1412,14 @@ namespace RamOPT
 
         private void RegisterGlobalHotkey()
         {
-            if (_settings.EnableGlobalHotkey && IsHandleCreated)
+            if (_settings != null && _settings.EnableGlobalHotkey && IsHandleCreated)
             {
+                if (_hotkeyRegistered)
+                    UnregisterGlobalHotkey();
+
                 bool ok = NativeMethods.RegisterHotKey(Handle, HOTKEY_ID,
                     NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, 0x52);
+                _hotkeyRegistered = ok;
                 if (!ok && _consoleLog != null)
                 {
                     _consoleLog.AppendLine("WARN :: atalho [Ctrl+Alt+R] ja esta em uso por outro app", Theme.AmberWarn);
@@ -1420,12 +1433,13 @@ namespace RamOPT
             {
                 NativeMethods.UnregisterHotKey(Handle, HOTKEY_ID);
             }
+            _hotkeyRegistered = false;
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            if (_settings != null && _settings.EnableGlobalHotkey)
+            if (_isInitialized && _settings != null && _settings.EnableGlobalHotkey)
             {
                 RegisterGlobalHotkey();
             }

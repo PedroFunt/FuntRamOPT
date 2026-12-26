@@ -64,6 +64,7 @@ namespace RamOPT
             public ulong CpuTicks;
             public long GpuTicks;
             public long TimestampMs;
+            public long GpuTimestampMs;
             public long LastCpuActiveMs;
             public double LastCpuPct;
         }
@@ -135,7 +136,11 @@ namespace RamOPT
         public static bool IsNonGame(string name)
         {
             if (string.IsNullOrEmpty(name)) return true;
-            return NonGameProcesses.Contains(name) || _userNonGames.Contains(name);
+            if (NonGameProcesses.Contains(name)) return true;
+            lock (_lock)
+            {
+                return _userNonGames.Contains(name);
+            }
         }
 
         public static void IgnorePidForSession(int pid)
@@ -223,8 +228,11 @@ namespace RamOPT
                     if (status == NativeMethods.STATUS_INFO_LENGTH_MISMATCH && needed > 0)
                     {
                         Marshal.FreeHGlobal(_procBuffer);
-                        _procBufferCap = needed + 131072;
-                        _procBuffer = Marshal.AllocHGlobal(_procBufferCap);
+                        _procBuffer = IntPtr.Zero;
+                        _procBufferCap = 0;
+                        int newCap = needed + 131072;
+                        _procBuffer = Marshal.AllocHGlobal(newCap);
+                        _procBufferCap = newCap;
                     }
                     else
                     {
@@ -643,6 +651,7 @@ namespace RamOPT
                     CpuTicks = cpuTicks,
                     GpuTicks = 0,
                     TimestampMs = nowMs,
+                    GpuTimestampMs = 0,
                     LastCpuActiveMs = nowMs,
                     LastCpuPct = 0.0
                 };
@@ -656,13 +665,23 @@ namespace RamOPT
             ProcSample sample;
             if (_lastSamples.TryGetValue(pid, out sample))
             {
-                if (sample.GpuTicks > 0 && gpuTicks >= sample.GpuTicks)
+                if (sample.GpuTimestampMs > 0 && gpuTicks >= sample.GpuTicks)
                 {
-                    long dtMs = Math.Max(500, nowMs - sample.TimestampMs);
-                    gpuPct = ((gpuTicks - sample.GpuTicks) / (dtMs * 10000.0)) * 100.0;
+                    long dtMs = nowMs - sample.GpuTimestampMs;
+                    if (dtMs >= 500)
+                    {
+                        gpuPct = ((gpuTicks - sample.GpuTicks) / (dtMs * 10000.0)) * 100.0;
+                        sample.GpuTicks = gpuTicks;
+                        sample.GpuTimestampMs = nowMs;
+                        _lastSamples[pid] = sample;
+                    }
                 }
-                sample.GpuTicks = gpuTicks;
-                _lastSamples[pid] = sample;
+                else
+                {
+                    sample.GpuTicks = gpuTicks;
+                    sample.GpuTimestampMs = nowMs;
+                    _lastSamples[pid] = sample;
+                }
             }
             return gpuPct;
         }

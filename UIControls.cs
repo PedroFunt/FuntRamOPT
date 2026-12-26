@@ -438,19 +438,19 @@ namespace RamOPT
 
             using (SolidBrush titleBrush = new SolidBrush(Theme.GreenMuted))
             {
-                g.DrawString(Title.ToUpper(), Theme.FontStatLabel, titleBrush, 8, 6);
+                g.DrawString(Title.ToUpper(), Theme.FontStatLabel, titleBrush, 8, 5);
             }
 
             using (SolidBrush valBrush = new SolidBrush(Theme.GreenText))
             {
-                g.DrawString(Value, Theme.FontStatVal, valBrush, 7, 21);
+                g.DrawString(Value, Theme.FontStatVal, valBrush, 7, 19);
             }
 
             if (!string.IsNullOrEmpty(Subtitle))
             {
                 using (SolidBrush subBrush = new SolidBrush(Theme.GreenDim))
                 {
-                    g.DrawString(Subtitle, Theme.FontStatSub, subBrush, 8, 44);
+                    g.DrawString(Subtitle, Theme.FontStatSub, subBrush, 8, 40);
                 }
             }
         }
