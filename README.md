@@ -1,19 +1,24 @@
-# RamOPT v1.0
+# RamOPT v1.1
 
-Otimizador de memória RAM para Windows focado em baixo consumo de recursos, limpeza segura sem fechar aplicativos e proteção automática de jogos em execução.
+Otimizador de memória RAM para Windows focado em baixo consumo de recursos, limpeza segura sem fechar aplicativos e proteção comportamental de jogos e áudio em execução.
 
-Construído em C# (.NET Framework 4.x nativo do Windows) usando APIs Win32 e do Kernel NT, sem dependências externas.
+Construído em C# (.NET Framework 4.x nativo do Windows, x64) usando APIs Win32, COM e do Kernel NT, sem dependências externas.
 
 ## Recursos
 
-- **Limpeza segura de memória:** reduz o *Working Set* de processos em segundo plano, purga a *Standby List* do Windows NT (em modo Administrador) e aciona a combinação de páginas duplicadas sem encerrar nenhum aplicativo.
-- **Modo Gamer comportamental:** detecta jogos automaticamente via uso 3D/VRAM dedicada (`D3DKMTQueryStatistics`), tela cheia/borderless, perfil de CPU+RAM e pastas de jogos. Mantém o jogo blindado na sessão mesmo após `Alt+Tab` e usa purga de baixa prioridade na *Standby List* (`MemoryPurgeLowPriorityStandbyList`) para preservar o cache ativo do jogo.
-- **Lista de Exceções (Whitelist):** permite marcar processos em execução ou adicionar qualquer `.exe` manualmente para nunca ter a memória limpa.
-- **Limpeza Automática:**
-  - Por limite de uso de RAM (padrão `> 80%`).
-  - Por temporizador configurável em **segundos** ou **minutos** (mínimo seguro: `10 seg` / `1 min`).
-- **Iniciar com o Windows:** opção integrada para iniciar automaticamente já minimizado na bandeja do sistema (cria tarefa agendada com privilégios elevados quando ativado como Administrador, sem popup de UAC no boot).
-- **Interface terminal e bandeja do sistema:** monitoramento ao vivo (`USED / FREE / TOTAL / CACHE`), osciloscópio de histórico, ícone dinâmico com `%` de RAM, menu rápido na bandeja e atalho global `Ctrl + Alt + R`.
+- **Perfis de Limpeza (`GAMER` / `BALANCED` / `DEEP`):**
+  - **Smart Idle-Only Trim:** em jogos (ou perfil `GAMER`), limpa apenas processos realmente ociosos em segundo plano (`CPU < 1,5%` há mais de 45s), evitando *re-inflation* e micro-travamentos.
+  - **Standby List real (`NtQuerySystemInformation`):** lê os buckets `P0..P7`, `Modified` e `Free+Zero` diretamente do Kernel NT e usa gatilho duplo estilo ISLC (`Free` baixo + `Standby` inflada) para purgar sob pressão real mantendo o *Working Set* do jogo intacto.
+  - **Modo `DEEP`:** adiciona limpeza do *System File Cache* (fora de jogos) e combinação de páginas duplicadas.
+- **Modo Gamer Comportamental (Event-Driven + Anti-Cheat Safe):**
+  - Detecção orientada a eventos via `SetWinEventHook` + leitura nativa sem `OpenProcess` via `NtQuerySystemInformation(5)`.
+  - Detecta jogos automaticamente via **VRAM dedicada real** (`D3DKMTQueryStatistics` filtrando segmentos `Aperture == 0` e múltiplos nós 3D), **árvore de launchers (`ParentPID`)** (Steam, Epic, Riot, Xbox, EA, Battle.net, CurseForge, etc.), **tela cheia/borderless real** (compatível com 1440p/4K, multi-monitor e UWP/Game Pass, ignorando overlays como NVIDIA Overlay e Wallpaper Engine) e perfil de CPU+RAM.
+  - Mantém o jogo blindado na sessão mesmo após `Alt+Tab`, com painel discreto **`[SHIELD]`** para inspecionar ou dispensar falsos positivos com 1 clique.
+- **Audio Shield (`Core Audio`):** detecta sob demanda na hora da limpeza processos emitindo áudio/chamadas ativas (Discord, Spotify, YouTube) e preserva sua memória automaticamente para evitar estalos ou cortes de voz.
+- **Lista de Exceções (Whitelist):** permite marcar processos em execução ou adicionar executáveis por caminho exato para nunca terem a memória limpa.
+- **Limpeza Automática:** por limite de RAM / pressão da Standby List (estilo ISLC) ou por temporizador configurável em **segundos** ou **minutos** (mínimo seguro: `10 seg` / `1 min`).
+- **Iniciar com o Windows:** opção integrada via COM nativo (`Schedule.Service`) para iniciar automaticamente já na bandeja com privilégios elevados (sem popup de UAC, sem bloqueio na bateria e sem limite de 72h).
+- **Interface Terminal & Bandeja:** monitoramento ao vivo (`USED / FREE / TOTAL / STDBY`), osciloscópio, ícone dinâmico escalado por DPI, self-trim automático ao minimizar e atalho global `Ctrl + Alt + R`.
 
 ## Uso via CLI
 
@@ -24,7 +29,7 @@ RamOPT.exe --minimized   # Inicia minimizado na bandeja do sistema
 
 ## Compilação
 
-Não requer Visual Studio nem SDK externo — utiliza o compilador `csc.exe` nativo do Windows:
+Não requer Visual Studio nem SDK externo — utiliza o compilador `csc.exe` 64-bit nativo do Windows:
 
 ```cmd
 build.bat
@@ -34,12 +39,12 @@ O executável `RamOPT.exe` será gerado na raiz do projeto.
 
 ## Requisitos
 
-- Windows 10 ou Windows 11 (x64 recomendado).
+- Windows 10 ou Windows 11 (64-bit).
 - Executar como **Administrador** para habilitar a purga da *Standby List* do Kernel NT (`[ROOT: KERNEL]`).
 
 ## Configurações
 
-As preferências e a lista de exceções são salvas em:
+As preferências, exceções e não-jogos personalizados são salvos de forma atômica em:
 
 ```text
 %APPDATA%\RamOPT\settings.ini

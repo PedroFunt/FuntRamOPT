@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -14,26 +15,30 @@ namespace RamOPT
         private AppSettings _settings;
         private bool _isAdmin;
         private System.Windows.Forms.Timer _refreshTimer;
-        private DateTime _lastCleanTime = DateTime.MinValue;
-        private DateTime _lastTimerCleanTime = DateTime.Now;
+        private long _lastCleanTicks = 0;
+        private long _lastTimerCleanTicks = DateTime.UtcNow.Ticks;
         private int _tickCounter = 0;
         private int _isDetecting = 0;
-        private bool _isCleaning = false;
+        private int _isCleaning = 0;
+        private int _isClosing = 0;
+        private int _startupToggleGen = 0;
         private bool _allowRealExit = false;
         private bool _startHidden = false;
         private bool _cursorBlink = true;
         private ToolTip _termTip;
 
-        // Cached telemetry for instant tray menu status
+        // Event-driven foreground hook (0% CPU idle!)
+        private NativeMethods.WinEventDelegate _fgWinEventDelegate;
+        private IntPtr _fgHookHandle = IntPtr.Zero;
+
         private RamSnapshot _lastSnapshot = new RamSnapshot();
 
-        // Tray GDI resource tracking (prevents handle leak!)
+        // DPI-aware tray icon tracking (zero GDI handle leak!)
         private int _lastTrayPercent = -1;
-        private IntPtr _currentTrayHIcon = IntPtr.Zero;
         private Icon _currentTrayIcon = null;
 
         // Header controls
-        private Panel _headerPanel;
+        private DoubleBufferedPanel _headerPanel;
         private Label _lblTitle;
         private Label _lblSubtitle;
         private Label _lblBadge;
@@ -44,16 +49,19 @@ namespace RamOPT
         private TerminalRamMonitor _monitor;
         private TerminalStatCell _cardUsed;
         private TerminalStatCell _cardAvail;
-        private TerminalStatCell _cardCache;
+        private TerminalStatCell _cardStandby;
         private TerminalStatCell _cardProcs;
 
         private TerminalActionButton _btnClean;
         private TerminalLogBox _consoleLog;
         private Button _btnExceptions;
+        private Button _btnProfile;
+        private Button _btnShieldViewer;
 
         // Settings panel
-        private Panel _panelSettings;
+        private DoubleBufferedPanel _panelSettings;
         private TerminalToggleRow _rowProtectGames;
+        private TerminalToggleRow _rowAudioShield;
         private TerminalToggleRow _rowShowDetected;
         private TerminalToggleRow _rowAutoClean;
         private TerminalTimerToggleRow _rowTimerClean;
@@ -67,9 +75,12 @@ namespace RamOPT
         private ContextMenuStrip _trayMenu;
         private ToolStripMenuItem _trayHeaderItem;
         private ToolStripMenuItem _trayCleanItem;
+        private ToolStripMenuItem _trayProfileItem;
         private ToolStripMenuItem _trayGamerItem;
+        private ToolStripMenuItem _trayAudioItem;
         private ToolStripMenuItem _trayAutoItem;
         private ToolStripMenuItem _trayTimerItem;
+        private ToolStripMenuItem _trayShieldItem;
         private ToolStripMenuItem _trayExceptionsItem;
         private ToolStripMenuItem _trayOpenItem;
         private ToolStripMenuItem _trayExitItem;
@@ -79,44 +90,129 @@ namespace RamOPT
         public MainForm(bool cliStartMinimized = false)
         {
             _settings = AppSettings.Load();
+            GameDetector.LoadUserNonGames(_settings.CustomNonGames);
             _isAdmin = NativeMethods.IsAdministrator();
             _startHidden = cliStartMinimized || (_settings.StartMinimized && _settings.MinimizeToTray);
-            _lastTimerCleanTime = DateTime.Now;
+            Interlocked.Exchange(ref _lastTimerCleanTicks, DateTime.UtcNow.Ticks);
 
             InitializeWindow();
             InitializeComponents();
             InitializeTray();
 
-            // Force handle creation immediately so hotkeys, WM_SHOWME and tray menu work even if started hidden
-            IntPtr _ = this.Handle;
+            // Force handle creation immediately so hotkeys, WM_SHOWME, UIPI filter and tray work even if hidden
+            IntPtr h = this.Handle;
+            try
+            {
+                // Allow non-elevated second instance to wake an elevated tray instance (fixes Windows UIPI drop!)
+                NativeMethods.ChangeWindowMessageFilterEx(h, (uint)Program.WM_SHOWME, NativeMethods.MSGFLT_ALLOW, IntPtr.Zero);
+            }
+            catch { }
+
             RegisterGlobalHotkey();
+            InstallForegroundHook();
 
             _refreshTimer = new System.Windows.Forms.Timer();
-            _refreshTimer.Interval = 1500;
+            _refreshTimer.Interval = _startHidden ? 3000 : 1500;
             _refreshTimer.Tick += (s, e) => OnRefreshTick();
             _refreshTimer.Start();
 
             int excCount = _settings.CustomExceptions != null ? _settings.CustomExceptions.Count : 0;
-            _consoleLog.AppendLine(string.Format("INIT :: modo={0} | gamer={1} | excecoes={2}",
-                _isAdmin ? "KERNEL_TURBO" : "USER_STD",
+            _consoleLog.AppendLine(string.Format("INIT :: modo={0} | perfil={1} | gamer={2} | audio={3} | exc={4}",
+                _isAdmin ? "KERNEL" : "USER",
+                _settings.GetNormalizedProfileName(),
                 _settings.ProtectGames ? "ON" : "OFF",
+                _settings.AudioShieldEnabled ? "ON" : "OFF",
                 excCount), Theme.GreenPrimary);
-            _consoleLog.AppendLine("SHIELD :: deteccao comportamental (GPU/VRAM + Fullscreen + CPU/RAM)", Theme.GreenMuted);
+            _consoleLog.AppendLine("ENGINE :: WinEventHook + NtQuerySysInfo(5/80) + D3DKMT VRAM", Theme.GreenMuted);
             _consoleLog.AppendLine("READY :: pressione [CTRL+ALT+R] ou clique acima para purgar", Theme.GreenSoft);
 
             RefreshRamStats();
 
-            // Sync Startup toggle asynchronously with real OS registration (zero startup latency)
+            // Sync Startup toggle asynchronously with real OS registration (protected by generation counter)
+            int initGen = Volatile.Read(ref _startupToggleGen);
             ThreadPool.QueueUserWorkItem((state) =>
             {
-                bool actual = StartupManager.IsRegisteredInSystem();
-                if (actual != _settings.StartWithWindows && !IsDisposed && IsHandleCreated)
+                try
                 {
+                    bool actual = StartupManager.IsRegisteredInSystem();
+                    if (Volatile.Read(ref _isClosing) != 0 || Volatile.Read(ref _startupToggleGen) != initGen)
+                        return;
+
+                    if (actual != _settings.StartWithWindows && !IsDisposed && !Disposing && IsHandleCreated)
+                    {
+                        BeginInvoke(new Action(() =>
+                        {
+                            if (IsDisposed || Disposing || Volatile.Read(ref _startupToggleGen) != initGen)
+                                return;
+                            _settings.StartWithWindows = actual;
+                            _rowStartup.SetCheckedSilent(actual);
+                        }));
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private void InstallForegroundHook()
+        {
+            try
+            {
+                _fgWinEventDelegate = new NativeMethods.WinEventDelegate(OnForegroundWindowChanged);
+                _fgHookHandle = NativeMethods.SetWinEventHook(
+                    NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                    NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                    IntPtr.Zero,
+                    _fgWinEventDelegate,
+                    0,
+                    0,
+                    NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+            }
+            catch { }
+        }
+
+        private void OnForegroundWindowChanged(IntPtr hHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            if (!_settings.ProtectGames || Volatile.Read(ref _isClosing) != 0 || Volatile.Read(ref _isCleaning) != 0)
+                return;
+
+            TriggerBackgroundGameDetection(true);
+        }
+
+        private void TriggerBackgroundGameDetection(bool queryGpu)
+        {
+            if (Interlocked.CompareExchange(ref _isDetecting, 1, 0) != 0)
+                return;
+
+            ulong totalRam = _lastSnapshot.TotalBytes;
+            bool showDetected = _settings.ShowDetectedGames;
+
+            ThreadPool.QueueUserWorkItem((state) =>
+            {
+                try
+                {
+                    if (Volatile.Read(ref _isClosing) != 0)
+                        return;
+
+                    List<DetectedGameInfo> newlyDetected = GameDetector.SampleAndDetect(totalRam, null, queryGpu);
+                    int activeCount = GameDetector.ActiveStickyGameCount;
+
+                    if (Volatile.Read(ref _isClosing) != 0 || IsDisposed || Disposing || !IsHandleCreated)
+                        return;
+
                     BeginInvoke(new Action(() =>
                     {
-                        _settings.StartWithWindows = actual;
-                        _rowStartup.SetCheckedSilent(actual);
+                        if (IsDisposed || Disposing) return;
+                        UpdateShieldButtonLabel(activeCount);
+                        if (newlyDetected != null && newlyDetected.Count > 0 && showDetected)
+                        {
+                            _consoleLog.AppendLine("GAMER_SHIELD :: detectado: " + FormatDetectedGames(newlyDetected), Theme.GreenPrimary);
+                        }
                     }));
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _isDetecting, 0);
                 }
             });
         }
@@ -136,7 +232,10 @@ namespace RamOPT
         {
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(560, 784);
+            Size = new Size(560, 788);
+            MaximumSize = Size;
+            MinimumSize = Size;
+            MaximizeBox = false;
             BackColor = Theme.BgMain;
             ForeColor = Theme.GreenText;
             Text = "RamOPT";
@@ -147,9 +246,7 @@ namespace RamOPT
             {
                 Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
                 if (exeIcon != null)
-                {
                     this.Icon = exeIcon;
-                }
             }
             catch { }
 
@@ -169,9 +266,7 @@ namespace RamOPT
             Graphics g = e.Graphics;
 
             using (Pen outer = new Pen(Theme.BorderMid, 1f))
-            {
                 g.DrawRectangle(outer, 0, 0, Width - 1, Height - 1);
-            }
 
             using (Pen corner = new Pen(Theme.GreenPrimary, 1f))
             {
@@ -192,7 +287,7 @@ namespace RamOPT
             _termTip = TerminalTooltip.Create();
 
             // --- HEADER ---
-            _headerPanel = new Panel
+            _headerPanel = new DoubleBufferedPanel
             {
                 Location = new Point(1, 1),
                 Size = new Size(Width - 2, 56),
@@ -201,9 +296,7 @@ namespace RamOPT
             _headerPanel.Paint += (s, e) =>
             {
                 using (Pen div = new Pen(Theme.BorderDim, 1f))
-                {
                     e.Graphics.DrawLine(div, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
-                }
             };
 
             MouseEventHandler dragHandler = (s, e) =>
@@ -211,7 +304,7 @@ namespace RamOPT
                 if (e.Button == MouseButtons.Left)
                 {
                     NativeMethods.ReleaseCapture();
-                    NativeMethods.SendMessage(Handle, NativeMethods.WM_NCLBUTTONDOWN, NativeMethods.HTCAPTION, 0);
+                    NativeMethods.SendMessage(Handle, NativeMethods.WM_NCLBUTTONDOWN, (IntPtr)NativeMethods.HTCAPTION, IntPtr.Zero);
                 }
             };
             _headerPanel.MouseDown += dragHandler;
@@ -226,10 +319,12 @@ namespace RamOPT
             };
             _lblTitle.MouseDown += dragHandler;
 
+            Version ver = Assembly.GetExecutingAssembly().GetName().Version;
+            string verStr = ver != null ? string.Format("v{0}.{1}", ver.Major, ver.Minor) : "v1.1";
             int pid = Process.GetCurrentProcess().Id;
             _lblSubtitle = new Label
             {
-                Text = string.Format("// MEM_ENGINE v1.0 | PID:{0} | ZERO-KILL", pid),
+                Text = string.Format("// MEM_ENGINE {0} | PID:{1} | ZERO-KILL", verStr, pid),
                 Font = Theme.FontSub,
                 ForeColor = Theme.GreenMuted,
                 Location = new Point(15, 32),
@@ -257,7 +352,7 @@ namespace RamOPT
                 _lblBadge.Text = "[ROOT: KERNEL]";
                 _lblBadge.ForeColor = Theme.GreenPrimary;
                 _lblBadge.BackColor = Theme.BgAccentFill;
-                _termTip.SetToolTip(_lblBadge, "Modo Kernel Turbo (Administrador): Permite purgar a Standby List do Windows NT e otimizar processos elevados.");
+                _termTip.SetToolTip(_lblBadge, "Modo Kernel Turbo (Administrador): Permite purgar a Standby List (P0..P7) e System File Cache do Windows NT.");
             }
             else
             {
@@ -265,7 +360,7 @@ namespace RamOPT
                 _lblBadge.ForeColor = Theme.AmberWarn;
                 _lblBadge.BackColor = Theme.AmberFill;
                 _lblBadge.Click += (s, e) => RestartAsAdmin();
-                _termTip.SetToolTip(_lblBadge, "Modo Usuario Padrao: Clique aqui para reiniciar como Administrador e liberar o purge da Standby List no Kernel NT.");
+                _termTip.SetToolTip(_lblBadge, "Modo Usuario Padrao: Clique aqui para reiniciar como Administrador e ativar o Modo Kernel Turbo.");
             }
 
             _btnMin = CreateWindowButton("[_]", new Point(472, 14));
@@ -287,13 +382,9 @@ namespace RamOPT
             _btnClose.Click += (s, e) =>
             {
                 if (_settings.MinimizeToTray)
-                {
                     HideToTray(true);
-                }
                 else
-                {
                     ExitApplication();
-                }
             };
 
             _headerPanel.Controls.Add(_lblTitle);
@@ -305,15 +396,15 @@ namespace RamOPT
             // --- TERMINAL RAM MONITOR ---
             _monitor = new TerminalRamMonitor
             {
-                Location = new Point(18, 66),
-                Size = new Size(524, 188)
+                Location = new Point(18, 64),
+                Size = new Size(524, 184)
             };
-            _termTip.SetToolTip(_monitor, "Telemetria em tempo real da memoria RAM fisica, barra segmentada e historico de uso (osciloscopio).");
+            _termTip.SetToolTip(_monitor, "Telemetria em tempo real da RAM fisica, Standby List real (P0..P7 via NtQuerySystemInformation) e osciloscopio.");
 
             // --- 4 STAT CELLS ---
-            int cardY = 262;
+            int cardY = 256;
             int cardW = 125;
-            int cardH = 58;
+            int cardH = 56;
             int gap = 8;
             int startX = 18;
 
@@ -333,16 +424,16 @@ namespace RamOPT
                 Location = new Point(startX + (cardW + gap), cardY),
                 Size = new Size(cardW, cardH)
             };
-            _termTip.SetToolTip(_cardAvail, "Memoria RAM imediatamente disponivel para alocacao sem paginacao em disco.");
+            _termTip.SetToolTip(_cardAvail, "Memoria RAM disponivel (Livre + Standby reutilizavel).");
 
-            _cardCache = new TerminalStatCell
+            _cardStandby = new TerminalStatCell
             {
-                Title = "CACHE_OS",
+                Title = "STANDBY",
                 AccentColor = Theme.AmberWarn,
                 Location = new Point(startX + (cardW + gap) * 2, cardY),
                 Size = new Size(cardW, cardH)
             };
-            _termTip.SetToolTip(_cardCache, "Cache de sistema / standby do Windows mantido na RAM. Em Modo Gamer com jogo ativo, preserva o cache quente do jogo.");
+            _termTip.SetToolTip(_cardStandby, "Tamanho REAL da Standby List (P0..P7) lido direto do Kernel NT. Quando Free cai e Standby cresce, o gatilho estilo ISLC limpa sem travar jogos.");
 
             _cardProcs = new TerminalStatCell
             {
@@ -351,59 +442,46 @@ namespace RamOPT
                 Location = new Point(startX + (cardW + gap) * 3, cardY),
                 Size = new Size(cardW, cardH)
             };
-            _termTip.SetToolTip(_cardProcs, "Total de processos ativos monitorados via syscall nativa GetPerformanceInfo (zero overhead).");
+            _termTip.SetToolTip(_cardProcs, "Total de processos ativos via GetPerformanceInfo (pausado quando oculto na bandeja).");
 
             // --- MAIN ACTION BUTTON ---
             _btnClean = new TerminalActionButton
             {
                 Text = ">> EXECUTAR LIMPEZA DE RAM  [CTRL+ALT+R]",
-                Location = new Point(18, 328),
-                Size = new Size(524, 42)
+                Location = new Point(18, 320),
+                Size = new Size(524, 40)
             };
             _btnClean.Click += (s, e) => DoClean("MANUAL");
-            _termTip.SetToolTip(_btnClean, "Limpa Working Sets de processos ociosos, purga a Standby List do Kernel NT e combina paginas duplicadas. Jogos detectados e excecoes ficam 100% blindados!");
+            _termTip.SetToolTip(_btnClean, "Executa a limpeza conforme o perfil ativo (GAMER / BALANCED / DEEP), respeitando Modo Gamer, Audio Shield e Excecoes.");
 
             // --- CONSOLE OUTPUT LOG ---
             _consoleLog = new TerminalLogBox
             {
-                Location = new Point(18, 378),
-                Size = new Size(524, 78)
+                Location = new Point(18, 368),
+                Size = new Size(524, 74)
             };
 
-            // --- EXCEPTIONS BUTTON ---
-            _btnExceptions = new Button
-            {
-                Location = new Point(18, 464),
-                Size = new Size(524, 34),
-                BackColor = Theme.BgPanel,
-                ForeColor = Theme.GreenSoft,
-                FlatStyle = FlatStyle.Flat,
-                Font = Theme.FontRowBold,
-                Cursor = Cursors.Hand,
-                TextAlign = ContentAlignment.MiddleCenter
-            };
-            _btnExceptions.FlatAppearance.BorderSize = 1;
-            _btnExceptions.FlatAppearance.BorderColor = Theme.BorderMid;
-            _btnExceptions.FlatAppearance.MouseOverBackColor = Theme.BgHover;
-            _btnExceptions.MouseEnter += (s, e) =>
-            {
-                _btnExceptions.ForeColor = Theme.GreenPrimary;
-                _btnExceptions.FlatAppearance.BorderColor = Theme.GreenPrimary;
-            };
-            _btnExceptions.MouseLeave += (s, e) =>
-            {
-                _btnExceptions.ForeColor = Theme.GreenSoft;
-                _btnExceptions.FlatAppearance.BorderColor = Theme.BorderMid;
-            };
+            // --- 3-BUTTON COMMAND BAR (Excecoes + Perfil + Shield Viewer) ---
+            int barY = 450;
+            _btnExceptions = CreateCommandBarButton("", new Point(18, barY), new Size(258, 32));
             _btnExceptions.Click += (s, e) => OpenExceptionsManager();
+            _termTip.SetToolTip(_btnExceptions, "Abre a whitelist de processos que nunca devem ter o Working Set limpo.");
             UpdateExceptionsButtonLabel();
-            _termTip.SetToolTip(_btnExceptions, "Abre a whitelist de processos que nunca devem ter o cache da RAM limpo (ex: jogos especificos, IDEs, gravadores).");
 
-            // --- SETTINGS PANEL (8 compact terminal rows) ---
-            _panelSettings = new Panel
+            _btnProfile = CreateCommandBarButton("", new Point(284, barY), new Size(142, 32));
+            _btnProfile.Click += (s, e) => CycleCleanProfile();
+            _termTip.SetToolTip(_btnProfile, "Alterna o perfil de limpeza:\n• GAMER: apara apenas processos ociosos (>45s CPU 0%) + Standby sob pressao real (zero stutter).\n• BALANCED (padrao): modo GAMER durante jogos e limpeza completa fora de jogo.\n• DEEP: limpeza maxima + System File Cache (fora de jogos).");
+            UpdateProfileButtonLabel();
+
+            _btnShieldViewer = CreateCommandBarButton("[SHIELD: 0]", new Point(434, barY), new Size(108, 32));
+            _btnShieldViewer.Click += (s, e) => OpenShieldedGamesViewer();
+            _termTip.SetToolTip(_btnShieldViewer, "Mostra quais jogos o Modo Gamer detectou e blindou nesta sessao, permitindo dispensar falsos positivos com 1 clique.");
+
+            // --- SETTINGS PANEL (9 crisp rows) ---
+            _panelSettings = new DoubleBufferedPanel
             {
-                Location = new Point(18, 506),
-                Size = new Size(524, 262),
+                Location = new Point(18, 490),
+                Size = new Size(524, 286),
                 BackColor = Theme.BgPanel
             };
             _panelSettings.Paint += (s, e) =>
@@ -416,13 +494,13 @@ namespace RamOPT
             int rowX = 10;
             int rowW = 504;
             int rowH = 28;
-            int rowStep = 29;
+            int rowStep = 28;
             int y0 = 24;
 
             _rowProtectGames = new TerminalToggleRow
             {
-                Title = "MODO GAMER: Blindar jogos (GPU/VRAM + Tela Cheia)",
-                HelpText = "Detector comportamental inteligente: identifica jogos automaticamente via GPU/VRAM dedicada (D3DKMT), tela cheia/borderless, CPU+RAM e pastas de jogos. Mantem o jogo blindado na sessao mesmo no Alt+Tab e usa purge seguro na Standby List para evitar travadas e quedas de FPS.",
+                Title = "MODO GAMER: Blindar jogos (VRAM + PPID + FS)",
+                HelpText = "Detector comportamental v1.1: detecta jogos via VRAM dedicada real (D3DKMT), arvore de launchers (Steam/Epic/Riot/Xbox), tela cheia/borderless (1440p/4K + UWP) e CPU+RAM. Sobrevive ao Alt+Tab e nunca toca anti-cheats com OpenProcess agressivo.",
                 Checked = _settings.ProtectGames,
                 Location = new Point(rowX, y0),
                 Size = new Size(rowW, rowH)
@@ -435,12 +513,28 @@ namespace RamOPT
             };
             _rowProtectGames.AttachHelpTip(_termTip, _rowProtectGames.HelpText);
 
+            _rowAudioShield = new TerminalToggleRow
+            {
+                Title = "AUDIO SHIELD: Blindar apps tocando som/call",
+                HelpText = "Consulta o Windows Core Audio na hora da limpeza para nao limpar processos emitindo audio ativo no momento (ex.: Discord em call, Spotify, YouTube), evitando estalos ou cortes de voz.",
+                Checked = _settings.AudioShieldEnabled,
+                Location = new Point(rowX, y0 + rowStep),
+                Size = new Size(rowW, rowH)
+            };
+            _rowAudioShield.CheckedChanged += (s, e) =>
+            {
+                _settings.AudioShieldEnabled = _rowAudioShield.Checked;
+                _settings.Save();
+                _consoleLog.AppendLine("CFG :: audio_shield=" + (_settings.AudioShieldEnabled ? "ON" : "OFF"), Theme.GreenSoft);
+            };
+            _rowAudioShield.AttachHelpTip(_termTip, _rowAudioShield.HelpText);
+
             _rowShowDetected = new TerminalToggleRow
             {
                 Title = "LOG GAMER: Exibir jogos detectados no console",
                 HelpText = "Opcional: quando ativado, mostra no CONSOLE_OUT e nas notificacoes qual processo de jogo foi detectado e blindado automaticamente pelo Modo Gamer.",
                 Checked = _settings.ShowDetectedGames,
-                Location = new Point(rowX, y0 + rowStep),
+                Location = new Point(rowX, y0 + rowStep * 2),
                 Size = new Size(rowW, rowH)
             };
             _rowShowDetected.CheckedChanged += (s, e) =>
@@ -450,42 +544,38 @@ namespace RamOPT
                 if (_settings.ShowDetectedGames)
                 {
                     List<DetectedGameInfo> games = GameDetector.GetActiveStickyGames();
-                    if (games.Count > 0)
-                    {
-                        _consoleLog.AppendLine(string.Format("GAMER_SHIELD :: {0} ativo(s): {1}",
-                            games.Count, FormatDetectedGames(games)), Theme.GreenPrimary);
-                    }
-                    else
-                    {
-                        _consoleLog.AppendLine("GAMER_SHIELD :: exibicao ativada (nenhum jogo detectado agora)", Theme.GreenSoft);
-                    }
+                    _consoleLog.AppendLine(games.Count > 0
+                        ? string.Format("GAMER_SHIELD :: {0} ativo(s): {1}", games.Count, FormatDetectedGames(games))
+                        : "GAMER_SHIELD :: exibicao ativada (nenhum jogo detectado agora)", Theme.GreenSoft);
                 }
             };
             _rowShowDetected.AttachHelpTip(_termTip, _rowShowDetected.HelpText);
 
             _rowAutoClean = new TerminalToggleRow
             {
-                Title = string.Format("AUTO-CLEAN: Limpar RAM acima de {0}%", _settings.AutoCleanThreshold),
-                HelpText = "Monitora a memoria em segundo plano. Se o uso ultrapassar o limite configurado, limpa automaticamente (com intervalo minimo de 2 minutos).",
+                Title = string.Format("AUTO-CLEAN: RAM >{0}% ou Standby sob pressao", _settings.AutoCleanThreshold),
+                HelpText = string.Format("Gatilho inteligente estilo ISLC: limpa automaticamente se o uso ultrapassar {0}% OU se a RAM livre (Free+Zero) cair abaixo de {1} MB com Standby List acima de {2} MB (cooldown minimo de 2 minutos).",
+                    _settings.AutoCleanThreshold, _settings.StandbyTriggerFreeMB, _settings.StandbyTriggerSizeMB),
                 Checked = _settings.AutoCleanEnabled,
-                Location = new Point(rowX, y0 + rowStep * 2),
+                Location = new Point(rowX, y0 + rowStep * 3),
                 Size = new Size(rowW, rowH)
             };
             _rowAutoClean.CheckedChanged += (s, e) =>
             {
                 _settings.AutoCleanEnabled = _rowAutoClean.Checked;
                 _settings.Save();
-                _consoleLog.AppendLine("CFG :: auto_clean_80=" + (_settings.AutoCleanEnabled ? "ON" : "OFF"), Theme.GreenSoft);
+                _consoleLog.AppendLine(string.Format("CFG :: auto_clean(>{0}%/ISLC)={1}",
+                    _settings.AutoCleanThreshold, _settings.AutoCleanEnabled ? "ON" : "OFF"), Theme.GreenSoft);
             };
             _rowAutoClean.AttachHelpTip(_termTip, _rowAutoClean.HelpText);
 
             _rowTimerClean = new TerminalTimerToggleRow
             {
-                Location = new Point(rowX, y0 + rowStep * 3),
+                Location = new Point(rowX, y0 + rowStep * 4),
                 Size = new Size(rowW, rowH),
                 IntervalUnit = _settings.GetNormalizedTimerUnit(),
                 IntervalValue = _settings.TimerCleanValue,
-                HelpText = "Executa a limpeza de RAM automaticamente no intervalo definido (clique em [MIN]/[SEG] para alternar a unidade; minimo seguro: 10 seg ou 1 min).\n\nRECOMENDADO: Ative o Modo Gamer ou adicione seus aplicativos/jogos na Lista de Excecoes para evitar travadas no sistema ou quedas de FPS durante a execucao automatica."
+                HelpText = "Executa a limpeza de RAM automaticamente no intervalo definido (clique em [MIN]/[SEG] para alternar; minimo seguro: 10 seg ou 1 min).\n\nRECOMENDADO: Mantenha o Modo Gamer e o Audio Shield ativados (ou adicione excecoes) para evitar travadas no sistema ou quedas de FPS."
             };
             _rowTimerClean.SetCheckedSilent(_settings.TimerCleanEnabled);
             _rowTimerClean.ConfigChanged += (s, e) =>
@@ -494,7 +584,7 @@ namespace RamOPT
                 _settings.TimerCleanValue = _rowTimerClean.IntervalValue;
                 _settings.TimerCleanUnit = _rowTimerClean.IntervalUnit;
                 _settings.Save();
-                _lastTimerCleanTime = DateTime.Now;
+                Interlocked.Exchange(ref _lastTimerCleanTicks, DateTime.UtcNow.Ticks);
                 _panelSettings.Invalidate();
                 _consoleLog.AppendLine(string.Format("CFG :: timer_auto={0} ({1} {2})",
                     _settings.TimerCleanEnabled ? "ON" : "OFF",
@@ -506,9 +596,9 @@ namespace RamOPT
             _rowTray = new TerminalToggleRow
             {
                 Title = "TRAY MODE: Minimizar para bandeja ao fechar",
-                HelpText = "Ao clicar em [X], o RamOPT continua rodando silenciosamente na bandeja perto do relogio com atalho global e limpeza automatica ativos.",
+                HelpText = "Ao clicar em [X], o RamOPT continua rodando silenciosamente na bandeja perto do relogio (com self-trim automatico de RAM e modo baixo consumo).",
                 Checked = _settings.MinimizeToTray,
-                Location = new Point(rowX, y0 + rowStep * 4),
+                Location = new Point(rowX, y0 + rowStep * 5),
                 Size = new Size(rowW, rowH)
             };
             _rowTray.CheckedChanged += (s, e) =>
@@ -521,37 +611,20 @@ namespace RamOPT
             _rowStartup = new TerminalToggleRow
             {
                 Title = "STARTUP: Iniciar com o Windows (na bandeja)",
-                HelpText = "Inicia o RamOPT automaticamente ao ligar o Windows, ja oculto na bandeja perto do relogio (com --minimized).\n\nSe ativado como Administrador, cria uma tarefa agendada com privilegios elevados (Modo Kernel sem pedir UAC no boot).",
+                HelpText = "Inicia o RamOPT automaticamente ao ligar o Windows ja oculto na bandeja (--minimized).\n\nSe ativado como Administrador, registra uma tarefa via COM nativo (Schedule.Service) com privilegios elevados, sem popup de UAC, sem bloqueio em bateria e sem limite de 72h.",
                 Checked = _settings.StartWithWindows,
-                Location = new Point(rowX, y0 + rowStep * 5),
+                Location = new Point(rowX, y0 + rowStep * 6),
                 Size = new Size(rowW, rowH)
             };
-            _rowStartup.CheckedChanged += (s, e) =>
-            {
-                bool wantEnable = _rowStartup.Checked;
-                string modeUsed;
-                bool ok = StartupManager.SetEnabled(wantEnable, out modeUsed);
-                if (!ok && wantEnable)
-                {
-                    _rowStartup.SetCheckedSilent(false);
-                    _settings.StartWithWindows = false;
-                    _settings.Save();
-                    _consoleLog.AppendLine("ERR :: falha ao registrar inicializacao com o Windows", Theme.RedCrit);
-                    return;
-                }
-                _settings.StartWithWindows = wantEnable;
-                _settings.Save();
-                _consoleLog.AppendLine(string.Format("CFG :: start_with_windows={0} [{1}]",
-                    wantEnable ? "ON" : "OFF", modeUsed), Theme.GreenSoft);
-            };
+            _rowStartup.CheckedChanged += (s, e) => OnStartupToggleChanged();
             _rowStartup.AttachHelpTip(_termTip, _rowStartup.HelpText);
 
             _rowHotkey = new TerminalToggleRow
             {
                 Title = "HOTKEY GLOBAL: Atalho [Ctrl + Alt + R]",
-                HelpText = "Executa a limpeza instantanea a qualquer momento via Ctrl + Alt + R, inclusive dentro de jogos em tela cheia sem precisar dar Alt+Tab.",
+                HelpText = "Executa a limpeza instantanea a qualquer momento via Ctrl + Alt + R (com MOD_NOREPEAT), inclusive dentro de jogos em tela cheia.",
                 Checked = _settings.EnableGlobalHotkey,
-                Location = new Point(rowX, y0 + rowStep * 6),
+                Location = new Point(rowX, y0 + rowStep * 7),
                 Size = new Size(rowW, rowH)
             };
             _rowHotkey.CheckedChanged += (s, e) =>
@@ -571,7 +644,7 @@ namespace RamOPT
                 Title = "NOTIFICACOES: Alertar na bandeja ao limpar",
                 HelpText = "Exibe um aviso discreto perto do relogio informando quantos GB/MB foram liberados apos cada limpeza.",
                 Checked = _settings.ShowNotificationOnClean,
-                Location = new Point(rowX, y0 + rowStep * 7),
+                Location = new Point(rowX, y0 + rowStep * 8),
                 Size = new Size(rowW, rowH)
             };
             _rowNotify.CheckedChanged += (s, e) =>
@@ -582,6 +655,7 @@ namespace RamOPT
             _rowNotify.AttachHelpTip(_termTip, _rowNotify.HelpText);
 
             _panelSettings.Controls.Add(_rowProtectGames);
+            _panelSettings.Controls.Add(_rowAudioShield);
             _panelSettings.Controls.Add(_rowShowDetected);
             _panelSettings.Controls.Add(_rowAutoClean);
             _panelSettings.Controls.Add(_rowTimerClean);
@@ -594,12 +668,112 @@ namespace RamOPT
             Controls.Add(_monitor);
             Controls.Add(_cardUsed);
             Controls.Add(_cardAvail);
-            Controls.Add(_cardCache);
+            Controls.Add(_cardStandby);
             Controls.Add(_cardProcs);
             Controls.Add(_btnClean);
             Controls.Add(_consoleLog);
             Controls.Add(_btnExceptions);
+            Controls.Add(_btnProfile);
+            Controls.Add(_btnShieldViewer);
             Controls.Add(_panelSettings);
+        }
+
+        private void OnStartupToggleChanged()
+        {
+            bool wantEnable = _rowStartup.Checked;
+            int myGen = Interlocked.Increment(ref _startupToggleGen);
+            _rowStartup.Enabled = false;
+
+            ThreadPool.QueueUserWorkItem((state) =>
+            {
+                string modeUsed;
+                bool ok = StartupManager.SetEnabled(wantEnable, out modeUsed);
+
+                if (Volatile.Read(ref _isClosing) != 0 || IsDisposed || Disposing || !IsHandleCreated)
+                    return;
+
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (IsDisposed || Disposing) return;
+                        _rowStartup.Enabled = true;
+
+                        if (Volatile.Read(ref _startupToggleGen) != myGen)
+                            return;
+
+                        if (!ok)
+                        {
+                            _rowStartup.SetCheckedSilent(!wantEnable);
+                            string errMsg = modeUsed == "ADMIN_REQUIRED"
+                                ? "ERR :: tarefa elevada exige executar como Admin para remover"
+                                : "ERR :: falha ao atualizar inicializacao com o Windows";
+                            _consoleLog.AppendLine(errMsg, Theme.RedCrit);
+                            return;
+                        }
+
+                        _settings.StartWithWindows = wantEnable;
+                        _settings.Save();
+                        _consoleLog.AppendLine(string.Format("CFG :: start_with_windows={0} [{1}]",
+                            wantEnable ? "ON" : "OFF", modeUsed), Theme.GreenSoft);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private Button CreateCommandBarButton(string text, Point loc, Size sz)
+        {
+            Button btn = new Button
+            {
+                Text = text,
+                Location = loc,
+                Size = sz,
+                BackColor = Theme.BgPanel,
+                ForeColor = Theme.GreenSoft,
+                FlatStyle = FlatStyle.Flat,
+                Font = Theme.FontRowBold,
+                Cursor = Cursors.Hand,
+                TextAlign = ContentAlignment.MiddleCenter
+            };
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = Theme.BorderMid;
+            btn.FlatAppearance.MouseOverBackColor = Theme.BgHover;
+            btn.MouseEnter += (s, e) =>
+            {
+                btn.ForeColor = Theme.GreenPrimary;
+                btn.FlatAppearance.BorderColor = Theme.GreenPrimary;
+            };
+            btn.MouseLeave += (s, e) =>
+            {
+                btn.ForeColor = Theme.GreenSoft;
+                btn.FlatAppearance.BorderColor = Theme.BorderMid;
+            };
+            return btn;
+        }
+
+        private void CycleCleanProfile()
+        {
+            CleanProfile cur = _settings.GetCleanProfile();
+            if (cur == CleanProfile.Gamer) _settings.CleanProfileName = "BALANCED";
+            else if (cur == CleanProfile.Balanced) _settings.CleanProfileName = "DEEP";
+            else _settings.CleanProfileName = "GAMER";
+
+            _settings.Save();
+            UpdateProfileButtonLabel();
+            _consoleLog.AppendLine("CFG :: perfil=" + _settings.GetNormalizedProfileName(), Theme.GreenPrimary);
+        }
+
+        private void UpdateProfileButtonLabel()
+        {
+            string p = _settings.GetNormalizedProfileName();
+            _btnProfile.Text = "[PERFIL: " + p + "]";
+        }
+
+        private void UpdateShieldButtonLabel(int count)
+        {
+            _btnShieldViewer.Text = string.Format("[SHIELD: {0}]", count);
+            _btnShieldViewer.ForeColor = count > 0 ? Theme.GreenPrimary : Theme.GreenSoft;
         }
 
         private string GetSettingsHeaderTag()
@@ -607,7 +781,8 @@ namespace RamOPT
             if (_settings != null && _settings.TimerCleanEnabled)
             {
                 int totalSec = _settings.GetTimerIntervalSeconds();
-                double elapsed = (DateTime.Now - _lastTimerCleanTime).TotalSeconds;
+                long lastTicks = Interlocked.Read(ref _lastTimerCleanTicks);
+                double elapsed = (DateTime.UtcNow - new DateTime(lastTicks, DateTimeKind.Utc)).TotalSeconds;
                 int remain = Math.Max(0, totalSec - (int)elapsed);
                 TimeSpan ts = TimeSpan.FromSeconds(remain);
                 if (ts.TotalHours >= 1)
@@ -622,9 +797,7 @@ namespace RamOPT
             List<string> parts = new List<string>();
             int limit = Math.Min(3, games.Count);
             for (int i = 0; i < limit; i++)
-            {
                 parts.Add(string.Format("{0} ({1})", games[i].Name, games[i].Reason));
-            }
             return string.Join(", ", parts.ToArray());
         }
 
@@ -660,13 +833,13 @@ namespace RamOPT
         private void UpdateExceptionsButtonLabel()
         {
             int count = _settings.CustomExceptions != null ? _settings.CustomExceptions.Count : 0;
-            _btnExceptions.Text = string.Format("[+] GERENCIAR LISTA DE EXCECOES ({0} PROTEGIDO{1})...",
+            _btnExceptions.Text = string.Format("[+] EXCECOES ({0} PROTEGIDO{1})...",
                 count, count == 1 ? "" : "S");
         }
 
         private void OpenExceptionsManager()
         {
-            using (ExceptionsForm form = new ExceptionsForm(_settings))
+            using (ExceptionsForm form = new ExceptionsForm(_settings, this.Icon))
             {
                 if (form.ShowDialog(this) == DialogResult.OK)
                 {
@@ -674,6 +847,15 @@ namespace RamOPT
                     int count = _settings.CustomExceptions != null ? _settings.CustomExceptions.Count : 0;
                     _consoleLog.AppendLine(string.Format("WHITELIST :: atualizada ({0} processo(s) blindado(s))", count), Theme.GreenPrimary);
                 }
+            }
+        }
+
+        private void OpenShieldedGamesViewer()
+        {
+            using (ShieldedGamesForm form = new ShieldedGamesForm(_settings, this.Icon))
+            {
+                form.ShowDialog(this);
+                UpdateShieldButtonLabel(GameDetector.ActiveStickyGameCount);
             }
         }
 
@@ -709,6 +891,12 @@ namespace RamOPT
             };
             _trayCleanItem.Click += (s, e) => DoClean("MANUAL");
 
+            _trayProfileItem = new ToolStripMenuItem("[*]  PERFIL: BALANCED")
+            {
+                Padding = new Padding(8, 4, 12, 4)
+            };
+            _trayProfileItem.Click += (s, e) => CycleCleanProfile();
+
             _trayGamerItem = new ToolStripMenuItem("[ON ] MODO GAMER (Blindar Jogos)")
             {
                 Padding = new Padding(8, 4, 12, 4)
@@ -721,7 +909,19 @@ namespace RamOPT
                 _consoleLog.AppendLine("TRAY :: modo_gamer=" + (_settings.ProtectGames ? "ON" : "OFF"), Theme.GreenSoft);
             };
 
-            _trayAutoItem = new ToolStripMenuItem("[ON ] AUTO-CLEAN (>80%)")
+            _trayAudioItem = new ToolStripMenuItem("[ON ] AUDIO SHIELD (Som/Calls)")
+            {
+                Padding = new Padding(8, 4, 12, 4)
+            };
+            _trayAudioItem.Click += (s, e) =>
+            {
+                _settings.AudioShieldEnabled = !_settings.AudioShieldEnabled;
+                _settings.Save();
+                _rowAudioShield.SetCheckedSilent(_settings.AudioShieldEnabled);
+                _consoleLog.AppendLine("TRAY :: audio_shield=" + (_settings.AudioShieldEnabled ? "ON" : "OFF"), Theme.GreenSoft);
+            };
+
+            _trayAutoItem = new ToolStripMenuItem("[ON ] AUTO-CLEAN (>80% / ISLC)")
             {
                 Padding = new Padding(8, 4, 12, 4)
             };
@@ -741,13 +941,23 @@ namespace RamOPT
             {
                 _settings.TimerCleanEnabled = !_settings.TimerCleanEnabled;
                 _settings.Save();
-                _lastTimerCleanTime = DateTime.Now;
+                Interlocked.Exchange(ref _lastTimerCleanTicks, DateTime.UtcNow.Ticks);
                 _rowTimerClean.SetCheckedSilent(_settings.TimerCleanEnabled);
                 _panelSettings.Invalidate();
                 _consoleLog.AppendLine(string.Format("TRAY :: timer_auto={0} ({1} {2})",
                     _settings.TimerCleanEnabled ? "ON" : "OFF",
                     _settings.TimerCleanValue,
                     _settings.GetNormalizedTimerUnit()), Theme.GreenSoft);
+            };
+
+            _trayShieldItem = new ToolStripMenuItem("[*]  JOGOS BLINDADOS (0)...")
+            {
+                Padding = new Padding(8, 4, 12, 4)
+            };
+            _trayShieldItem.Click += (s, e) =>
+            {
+                RestoreFromTray();
+                OpenShieldedGamesViewer();
             };
 
             _trayExceptionsItem = new ToolStripMenuItem("[+]  EXCECOES / WHITELIST...")
@@ -767,13 +977,9 @@ namespace RamOPT
             _trayOpenItem.Click += (s, e) =>
             {
                 if (this.Visible && this.WindowState != FormWindowState.Minimized)
-                {
                     HideToTray(false);
-                }
                 else
-                {
                     RestoreFromTray();
-                }
             };
 
             _trayExitItem = new ToolStripMenuItem("X    ENCERRAR RAMOPT")
@@ -786,24 +992,25 @@ namespace RamOPT
             _trayMenu.Items.Add(_trayHeaderItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(_trayCleanItem);
+            _trayMenu.Items.Add(_trayProfileItem);
             _trayMenu.Items.Add(_trayGamerItem);
+            _trayMenu.Items.Add(_trayAudioItem);
             _trayMenu.Items.Add(_trayAutoItem);
             _trayMenu.Items.Add(_trayTimerItem);
+            _trayMenu.Items.Add(new ToolStripSeparator());
+            _trayMenu.Items.Add(_trayShieldItem);
             _trayMenu.Items.Add(_trayExceptionsItem);
             _trayMenu.Items.Add(_trayOpenItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(_trayExitItem);
 
-            // Handle MouseUp manually + SetForegroundWindow to prevent Windows 10/11 stuck-menu bug
             _trayIcon = new NotifyIcon
             {
                 Text = "RamOPT",
                 Visible = true
             };
             if (this.Icon != null)
-            {
                 _trayIcon.Icon = this.Icon;
-            }
 
             _trayIcon.MouseUp += OnTrayMouseUp;
             _trayIcon.DoubleClick += (s, e) => RestoreFromTray();
@@ -812,16 +1019,9 @@ namespace RamOPT
         private void OnTrayMouseUp(object sender, MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Right)
-            {
                 ShowTrayMenuSafely();
-            }
-            else if (e.Button == MouseButtons.Left)
-            {
-                if (_trayMenu != null && _trayMenu.Visible)
-                {
-                    _trayMenu.Close();
-                }
-            }
+            else if (e.Button == MouseButtons.Left && _trayMenu != null && _trayMenu.Visible)
+                _trayMenu.Close();
         }
 
         private void ShowTrayMenuSafely()
@@ -829,25 +1029,28 @@ namespace RamOPT
             if (_trayMenu == null)
                 return;
 
-            _trayHeaderItem.Text = string.Format("// RAM: {0}% ({1:0.0}/{2:0.0} GB) | {3}",
+            bool cleaning = Volatile.Read(ref _isCleaning) != 0;
+            _trayHeaderItem.Text = string.Format("// RAM:{0}% | STDBY:{1:0.0}G | {2}",
                 _lastSnapshot.LoadPercent,
-                _lastSnapshot.UsedGB,
-                _lastSnapshot.TotalGB,
+                _lastSnapshot.StandbyTotalGB,
                 _isAdmin ? "ROOT" : "USER");
 
-            _trayCleanItem.Enabled = !_isCleaning;
-            _trayCleanItem.Text = _isCleaning
+            _trayCleanItem.Enabled = !cleaning;
+            _trayCleanItem.Text = cleaning
                 ? "[...] LIMPANDO MEMORIA..."
                 : ">> LIMPAR RAM AGORA   [Ctrl+Alt+R]";
 
+            _trayProfileItem.Text = "[*]  PERFIL: " + _settings.GetNormalizedProfileName();
             _trayGamerItem.Text = (_settings.ProtectGames ? "[ON ] " : "[OFF] ") + "MODO GAMER (Blindar Jogos)";
-            _trayAutoItem.Text = string.Format("{0} AUTO-CLEAN (>{1}%)",
+            _trayAudioItem.Text = (_settings.AudioShieldEnabled ? "[ON ] " : "[OFF] ") + "AUDIO SHIELD (Som/Calls)";
+            _trayAutoItem.Text = string.Format("{0} AUTO-CLEAN (>{1}% / ISLC)",
                 _settings.AutoCleanEnabled ? "[ON ] " : "[OFF] ",
                 _settings.AutoCleanThreshold);
             _trayTimerItem.Text = string.Format("{0} TIMER AUTO ({1} {2})",
                 _settings.TimerCleanEnabled ? "[ON ] " : "[OFF] ",
                 _settings.TimerCleanValue,
                 _settings.GetNormalizedTimerUnit());
+            _trayShieldItem.Text = string.Format("[*]  JOGOS BLINDADOS ({0})...", GameDetector.ActiveStickyGameCount);
 
             bool isShown = this.Visible && this.WindowState != FormWindowState.Minimized;
             _trayOpenItem.Text = isShown ? "_    MINIMIZAR PARA BANDEJA" : ">    ABRIR TERMINAL";
@@ -862,14 +1065,10 @@ namespace RamOPT
             int x = cursor.X;
             int y = cursor.Y - menuSize.Height;
 
-            if (x + menuSize.Width > workArea.Right)
-                x = workArea.Right - menuSize.Width - 4;
-            if (x < workArea.Left)
-                x = workArea.Left + 4;
-            if (y < workArea.Top)
-                y = cursor.Y;
-            if (y + menuSize.Height > workArea.Bottom)
-                y = workArea.Bottom - menuSize.Height - 4;
+            if (x + menuSize.Width > workArea.Right) x = workArea.Right - menuSize.Width - 4;
+            if (x < workArea.Left) x = workArea.Left + 4;
+            if (y < workArea.Top) y = cursor.Y;
+            if (y + menuSize.Height > workArea.Bottom) y = workArea.Bottom - menuSize.Height - 4;
 
             _trayMenu.Show(new Point(x, y));
         }
@@ -878,6 +1077,9 @@ namespace RamOPT
         {
             Hide();
             ShowInTaskbar = false;
+            if (_refreshTimer != null) _refreshTimer.Interval = 3000; // Ultra-low-power tray polling!
+            MemoryEngine.SelfTrimWorkingSet();
+
             if (notify && _settings.ShowNotificationOnClean)
             {
                 _trayIcon.ShowBalloonTip(1500, "RamOPT", "Ativo na bandeja [Ctrl+Alt+R para limpar].", ToolTipIcon.Info);
@@ -886,28 +1088,24 @@ namespace RamOPT
 
         private void RestoreFromTray()
         {
+            if (_refreshTimer != null) _refreshTimer.Interval = 1500;
             Show();
             ShowInTaskbar = true;
             if (WindowState == FormWindowState.Minimized)
-            {
                 WindowState = FormWindowState.Normal;
-            }
             BringToFront();
             Activate();
             NativeMethods.SetForegroundWindow(Handle);
+            RefreshRamStats();
         }
 
         private void ExitApplication()
         {
             _allowRealExit = true;
             if (_trayMenu != null && _trayMenu.Visible)
-            {
                 _trayMenu.Close();
-            }
             if (_trayIcon != null)
-            {
                 _trayIcon.Visible = false;
-            }
             Close();
             Application.Exit();
         }
@@ -917,62 +1115,67 @@ namespace RamOPT
             if (_trayMenu != null && _trayMenu.Visible)
                 return;
 
+            // Keep hover tooltip text fresh even if integer percent didn't change
+            string tipText = string.Format("RamOPT | RAM:{0}% ({1:0.0}/{2:0.0}GB) Stdby:{3:0.0}GB",
+                percent, _lastSnapshot.UsedGB, _lastSnapshot.TotalGB, _lastSnapshot.StandbyTotalGB);
+            if (tipText.Length > 63) tipText = tipText.Substring(0, 63);
+            if (_trayIcon != null && _trayIcon.Text != tipText)
+                _trayIcon.Text = tipText;
+
             if (percent == _lastTrayPercent && _currentTrayIcon != null)
                 return;
 
             try
             {
-                using (Bitmap bmp = new Bitmap(16, 16))
+                // DPI-aware SmallIconSize (16px @ 100%, 24px @ 150%, 32px @ 200%) + Pixel font = never clips!
+                int sz = Math.Max(16, Math.Min(32, SystemInformation.SmallIconSize.Width));
+                using (Bitmap bmp = new Bitmap(sz, sz))
                 {
                     using (Graphics g = Graphics.FromImage(bmp))
                     {
                         g.SmoothingMode = SmoothingMode.None;
-                        g.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
+                        g.TextRenderingHint = sz <= 16 ? TextRenderingHint.SingleBitPerPixelGridFit : TextRenderingHint.AntiAliasGridFit;
                         g.Clear(Theme.BgConsole);
 
                         Color borderCol = Theme.GetLoadColor(percent);
 
-                        using (Pen pen = new Pen(borderCol, 1f))
-                        {
-                            g.DrawRectangle(pen, 0, 0, 15, 15);
-                        }
+                        using (Pen pen = new Pen(borderCol, sz >= 24 ? 2f : 1f))
+                            g.DrawRectangle(pen, 0, 0, sz - 1, sz - 1);
 
-                        using (Font font = new Font("Consolas", 7.5f, FontStyle.Bold))
+                        float pxFont = sz * 0.62f;
+                        using (Font font = new Font("Consolas", pxFont, FontStyle.Bold, GraphicsUnit.Pixel))
                         using (Brush brush = new SolidBrush(borderCol))
                         using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                         {
                             string txt = percent > 99 ? "99" : percent.ToString("00");
-                            g.DrawString(txt, font, brush, new RectangleF(-1, 1, 18, 15), sf);
+                            g.DrawString(txt, font, brush, new RectangleF(-1, 0, sz + 2, sz + 1), sf);
                         }
                     }
 
-                    IntPtr newHIcon = bmp.GetHicon();
-                    Icon newIcon = Icon.FromHandle(newHIcon);
+                    IntPtr rawHIcon = bmp.GetHicon();
+                    Icon clonedIcon;
+                    try
+                    {
+                        using (Icon temp = Icon.FromHandle(rawHIcon))
+                            clonedIcon = (Icon)temp.Clone();
+                    }
+                    finally
+                    {
+                        NativeMethods.DestroyIcon(rawHIcon);
+                    }
 
                     Icon oldIcon = _currentTrayIcon;
-                    IntPtr oldHIcon = _currentTrayHIcon;
-
-                    _currentTrayIcon = newIcon;
-                    _currentTrayHIcon = newHIcon;
+                    _currentTrayIcon = clonedIcon;
                     _lastTrayPercent = percent;
 
-                    _trayIcon.Icon = newIcon;
-                    _trayIcon.Text = string.Format("RamOPT | RAM: {0}% ({1:0.0}/{2:0.0} GB)",
-                        percent, _lastSnapshot.UsedGB, _lastSnapshot.TotalGB);
+                    if (_trayIcon != null)
+                        _trayIcon.Icon = clonedIcon;
 
                     if (oldIcon != null)
-                    {
                         oldIcon.Dispose();
-                    }
-                    if (oldHIcon != IntPtr.Zero)
-                    {
-                        NativeMethods.DestroyIcon(oldHIcon);
-                    }
                 }
             }
-            catch
-            {
-            }
+            catch { }
         }
 
         #endregion
@@ -981,89 +1184,82 @@ namespace RamOPT
         {
             _tickCounter++;
 
-            if (this.Visible && this.WindowState != FormWindowState.Minimized)
+            bool visible = this.Visible && this.WindowState != FormWindowState.Minimized;
+            if (visible)
             {
                 _cursorBlink = !_cursorBlink;
                 _lblTitle.Text = _cursorBlink ? "C:\\SYS> RAMOPT.EXE_" : "C:\\SYS> RAMOPT.EXE ";
 
                 if (_settings.TimerCleanEnabled)
-                {
-                    // Refresh live countdown tag in CONFIG_FLAGS header
                     _panelSettings.Invalidate(new Rectangle(_panelSettings.Width - 140, 0, 140, 22));
-                }
             }
 
             RefreshRamStats();
 
-            // Run lightweight behavioral game detector every 3 seconds (every 2nd tick) when Gamer Mode is ON
-            if (_settings.ProtectGames && (_tickCounter % 2 == 0) && !_isCleaning)
+            // Event-driven WinEventHook handles instant game focus switches at 0% CPU!
+            // Passive background sweep runs gently every ~12s (every 4th tray tick or 8th visible tick)
+            // to update idle CPU tracking and catch windowed games without burning CPU!
+            int sweepMod = visible ? 8 : 4;
+            if (_settings.ProtectGames && (_tickCounter % sweepMod == 0) && Volatile.Read(ref _isCleaning) == 0)
             {
-                if (Interlocked.CompareExchange(ref _isDetecting, 1, 0) == 0)
-                {
-                    ulong totalRam = _lastSnapshot.TotalBytes;
-                    ThreadPool.QueueUserWorkItem((state) =>
-                    {
-                        try
-                        {
-                            List<DetectedGameInfo> newlyDetected = GameDetector.SampleAndDetect(totalRam);
-                            if (newlyDetected != null && newlyDetected.Count > 0 && _settings.ShowDetectedGames)
-                            {
-                                if (!IsDisposed && IsHandleCreated)
-                                {
-                                    BeginInvoke(new Action(() =>
-                                    {
-                                        _consoleLog.AppendLine("GAMER_SHIELD :: detectado: " + FormatDetectedGames(newlyDetected), Theme.GreenPrimary);
-                                    }));
-                                }
-                            }
-                        }
-                        finally
-                        {
-                            Interlocked.Exchange(ref _isDetecting, 0);
-                        }
-                    });
-                }
+                TriggerBackgroundGameDetection(true);
             }
         }
 
         private void RefreshRamStats()
         {
-            RamSnapshot snap = MemoryEngine.GetSnapshot();
+            bool visible = this.Visible && this.WindowState != FormWindowState.Minimized;
+
+            // Skip GetPerformanceInfo when hidden in tray -> zero unnecessary syscalls!
+            RamSnapshot snap = MemoryEngine.GetSnapshot(visible);
             _lastSnapshot = snap;
 
-            if (this.Visible && this.WindowState != FormWindowState.Minimized)
+            if (visible)
             {
-                _monitor.UpdateValues(snap.LoadPercent, snap.UsedGB, snap.AvailGB, snap.TotalGB, snap.SystemCacheGB);
+                _monitor.UpdateValues(snap.LoadPercent, snap.UsedGB, snap.AvailGB, snap.TotalGB, snap.StandbyTotalGB);
 
                 _cardUsed.SetData(string.Format("{0:0.0} GB", snap.UsedGB), string.Format("{0}% aloc.", snap.LoadPercent));
-                _cardAvail.SetData(string.Format("{0:0.0} GB", snap.AvailGB), "disponivel");
-                _cardCache.SetData(string.Format("{0:0.0} GB", snap.SystemCacheGB), "standby/sys");
+                _cardAvail.SetData(string.Format("{0:0.0} GB", snap.AvailGB), string.Format("{0:0}MB zero", snap.FreeAndZeroMB));
+                _cardStandby.SetData(string.Format("{0:0.0} GB", snap.StandbyTotalGB), string.Format("mod:{0:0}MB", snap.ModifiedMB));
                 _cardProcs.SetData(snap.ProcessCount.ToString(), "ativos");
+                UpdateShieldButtonLabel(GameDetector.ActiveStickyGameCount);
             }
 
             UpdateTrayIcon((int)snap.LoadPercent);
 
-            if (!_isCleaning)
+            if (Volatile.Read(ref _isCleaning) == 0)
             {
-                // 1. Timed periodic auto-clean (user interval in seconds or minutes)
+                // 1. Timed periodic auto-clean
                 if (_settings.TimerCleanEnabled)
                 {
                     int intervalSec = _settings.GetTimerIntervalSeconds();
-                    if ((DateTime.Now - _lastTimerCleanTime).TotalSeconds >= intervalSec)
+                    long lastTimerTicks = Interlocked.Read(ref _lastTimerCleanTicks);
+                    if ((DateTime.UtcNow - new DateTime(lastTimerTicks, DateTimeKind.Utc)).TotalSeconds >= intervalSec)
                     {
-                        _lastTimerCleanTime = DateTime.Now;
+                        Interlocked.Exchange(ref _lastTimerCleanTicks, DateTime.UtcNow.Ticks);
                         DoClean("TIMER");
                         return;
                     }
                 }
 
-                // 2. Threshold auto-clean (> 80% RAM)
-                if (_settings.AutoCleanEnabled && snap.LoadPercent >= _settings.AutoCleanThreshold)
+                // 2. Smart Auto-Clean: % Threshold OR ISLC-Style Dual Standby Pressure Trigger!
+                if (_settings.AutoCleanEnabled)
                 {
-                    TimeSpan elapsed = DateTime.Now - _lastCleanTime;
-                    if (elapsed.TotalMinutes >= 2)
+                    bool hitPercent = snap.LoadPercent >= _settings.AutoCleanThreshold;
+                    bool hitIslcPressure = snap.FreeAndZeroMB < _settings.StandbyTriggerFreeMB &&
+                                           snap.StandbyTotalMB >= _settings.StandbyTriggerSizeMB;
+
+                    if (hitPercent || hitIslcPressure)
                     {
-                        DoClean("THRESHOLD");
+                        long lastClean = Interlocked.Read(ref _lastCleanTicks);
+                        double minsSinceLast = lastClean == 0
+                            ? 999.0
+                            : (DateTime.UtcNow - new DateTime(lastClean, DateTimeKind.Utc)).TotalMinutes;
+
+                        if (minsSinceLast >= 2.0)
+                        {
+                            DoClean(hitPercent ? "THRESHOLD" : "ISLC_STANDBY");
+                        }
                     }
                 }
             }
@@ -1071,90 +1267,114 @@ namespace RamOPT
 
         public void DoClean(string triggerMode)
         {
-            if (_isCleaning)
+            if (Interlocked.CompareExchange(ref _isCleaning, 1, 0) != 0)
                 return;
 
-            _isCleaning = true;
             _btnClean.IsBusy = true;
             _btnClean.Enabled = false;
 
             bool protectGames = _settings.ProtectGames;
+            bool audioShield = _settings.AudioShieldEnabled;
             bool showDetected = _settings.ShowDetectedGames;
+            CleanProfile profile = _settings.GetCleanProfile();
+            int freeMb = _settings.StandbyTriggerFreeMB;
+            int standbyMb = _settings.StandbyTriggerSizeMB;
             ExceptionMatcher matcherSnapshot = _settings.CreateMatcher();
 
             if (triggerMode == "TIMER")
-            {
-                _consoleLog.AppendLine(string.Format("TIMER_PURGE :: ciclo {0} {1} atingido, limpando RAM...",
-                    _settings.TimerCleanValue, _settings.GetNormalizedTimerUnit()), Theme.AmberWarn);
-            }
+                _consoleLog.AppendLine(string.Format("TIMER_PURGE :: ciclo {0} {1} atingido [{2}]...", _settings.TimerCleanValue, _settings.GetNormalizedTimerUnit(), _settings.GetNormalizedProfileName()), Theme.AmberWarn);
+            else if (triggerMode == "ISLC_STANDBY")
+                _consoleLog.AppendLine("ISLC_PURGE :: Free baixo + Standby alta detectados, purgando...", Theme.AmberWarn);
             else if (triggerMode == "THRESHOLD")
-            {
-                _consoleLog.AppendLine("AUTO_PURGE :: limite de RAM excedido, executando limpeza...", Theme.AmberWarn);
-            }
+                _consoleLog.AppendLine(string.Format("AUTO_PURGE :: RAM >={0}%, executando limpeza [{1}]...", _settings.AutoCleanThreshold, _settings.GetNormalizedProfileName()), Theme.AmberWarn);
             else
-            {
-                _consoleLog.AppendLine("EXEC :: iniciando purge de working sets + standby list...", Theme.AmberWarn);
-            }
+                _consoleLog.AppendLine("EXEC :: iniciando limpeza [" + _settings.GetNormalizedProfileName() + "]...", Theme.AmberWarn);
 
             ThreadPool.QueueUserWorkItem((state) =>
             {
-                CleanResult res = MemoryEngine.PerformClean(protectGames, matcherSnapshot);
-                _lastCleanTime = DateTime.Now;
-                _lastTimerCleanTime = DateTime.Now;
-
-                if (IsDisposed || !IsHandleCreated)
-                    return;
-
-                BeginInvoke(new Action(() =>
+                CleanResult res = null;
+                try
                 {
-                    _isCleaning = false;
-                    _btnClean.IsBusy = false;
-                    _btnClean.Enabled = true;
+                    res = MemoryEngine.PerformClean(protectGames, matcherSnapshot, profile, audioShield, freeMb, standbyMb);
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    Interlocked.Exchange(ref _lastCleanTicks, nowTicks);
+                    Interlocked.Exchange(ref _lastTimerCleanTicks, nowTicks);
+                }
+                catch { }
 
-                    _lastTrayPercent = -1;
-                    RefreshRamStats();
+                if (Volatile.Read(ref _isClosing) != 0 || IsDisposed || Disposing || !IsHandleCreated)
+                {
+                    Interlocked.Exchange(ref _isCleaning, 0);
+                    return;
+                }
 
-                    string standbyTag = res.UsedGameSafeStandbyPurge ? "SAFE_GAME" : (res.KernelCleaned ? "FULL_NT" : "STD");
-                    _consoleLog.AppendLine(
-                        string.Format("PURGE_OK :: -{0:0.00} GB ({1:0} MB) | {2}% -> {3}% | {4}ms [{5}]",
-                            res.FreedGB, res.FreedMB, res.Before.LoadPercent, res.After.LoadPercent, res.ElapsedMs, standbyTag),
-                        Theme.GreenPrimary);
-
-                    if (showDetected && !string.IsNullOrEmpty(res.ProtectedProcessNames))
+                try
+                {
+                    BeginInvoke(new Action(() =>
                     {
-                        _consoleLog.AppendLine(
-                            string.Format("SHIELD :: {0} limpos | blindados: {1}", res.ProcessesCleaned, res.ProtectedProcessNames),
-                            Theme.GreenSoft);
-                    }
-                    else if (res.ProtectedGamesCount > 0)
-                    {
-                        _consoleLog.AppendLine(
-                            string.Format("PROCS :: {0} limpos | Modo Gamer blindou {1} processo(s) de jogo",
-                                res.ProcessesCleaned, res.ProtectedGamesCount),
-                            Theme.GreenSoft);
-                    }
-                    else
-                    {
-                        _consoleLog.AppendLine(
-                            string.Format("PROCS :: {0}/{1} otimizados | kernel={2}",
-                                res.ProcessesCleaned, res.TotalProcesses, res.KernelCleaned ? "OK" : "STD"),
-                            Theme.GreenSoft);
-                    }
-
-                    if (_settings.ShowNotificationOnClean)
-                    {
-                        string title = triggerMode == "TIMER"
-                            ? "RamOPT: Limpeza Programada"
-                            : (triggerMode == "THRESHOLD" ? "RamOPT: Auto-Clean" : "RamOPT: RAM Liberada");
-                        string msg = string.Format("-{0:0.00} GB ({1:0} MB) | {2}% -> {3}% ({4}ms)",
-                            res.FreedGB, res.FreedMB, res.Before.LoadPercent, res.After.LoadPercent, res.ElapsedMs);
-                        if (showDetected && !string.IsNullOrEmpty(res.ProtectedProcessNames))
+                        try
                         {
-                            msg += string.Format("\nBlindado: {0}", res.ProtectedProcessNames);
+                            if (IsDisposed || Disposing) return;
+                            _btnClean.IsBusy = false;
+                            _btnClean.Enabled = true;
+
+                            if (res == null) return;
+
+                            _lastTrayPercent = -1;
+                            RefreshRamStats();
+
+                            _consoleLog.AppendLine(
+                                string.Format("PURGE_OK :: -{0:0.00} GB ({1:0} MB) | {2}%->{3}% | {4}ms [{5}]",
+                                    res.FreedGB, res.FreedMB, res.Before.LoadPercent, res.After.LoadPercent, res.ElapsedMs, res.StandbyAction),
+                                Theme.GreenPrimary);
+
+                            string extra = "";
+                            if (res.AudioProtectedCount > 0) extra += string.Format(" | audio:{0}", res.AudioProtectedCount);
+                            if (res.UsedIdleOnlyTrim && res.IdleSkippedCount > 0) extra += string.Format(" | ativos:{0}", res.IdleSkippedCount);
+
+                            if (showDetected && !string.IsNullOrEmpty(res.ProtectedProcessNames))
+                            {
+                                _consoleLog.AppendLine(
+                                    string.Format("SHIELD :: {0} limpos{1} | blindados: {2}", res.ProcessesCleaned, extra, res.ProtectedProcessNames),
+                                    Theme.GreenSoft);
+                            }
+                            else if (res.ProtectedGamesCount > 0)
+                            {
+                                _consoleLog.AppendLine(
+                                    string.Format("PROCS :: {0} limpos | jogos:{1}{2}", res.ProcessesCleaned, res.ProtectedGamesCount, extra),
+                                    Theme.GreenSoft);
+                            }
+                            else
+                            {
+                                _consoleLog.AppendLine(
+                                    string.Format("PROCS :: {0}/{1} otimizados{2} | kernel={3}",
+                                        res.ProcessesCleaned, res.TotalProcesses, extra, res.KernelCleaned ? "OK" : "STD"),
+                                    Theme.GreenSoft);
+                            }
+
+                            if (_settings.ShowNotificationOnClean)
+                            {
+                                string title = triggerMode == "TIMER"
+                                    ? "RamOPT: Limpeza Programada"
+                                    : (triggerMode == "ISLC_STANDBY" ? "RamOPT: Standby Purgada" :
+                                      (triggerMode == "THRESHOLD" ? "RamOPT: Auto-Clean" : "RamOPT: RAM Liberada"));
+                                string msg = string.Format("-{0:0.00} GB ({1:0} MB) | {2}% -> {3}% ({4}ms)",
+                                    res.FreedGB, res.FreedMB, res.Before.LoadPercent, res.After.LoadPercent, res.ElapsedMs);
+                                if (showDetected && !string.IsNullOrEmpty(res.ProtectedProcessNames))
+                                    msg += string.Format("\nBlindado: {0}", res.ProtectedProcessNames);
+                                _trayIcon.ShowBalloonTip(2500, title, msg, ToolTipIcon.Info);
+                            }
                         }
-                        _trayIcon.ShowBalloonTip(2500, title, msg, ToolTipIcon.Info);
-                    }
-                }));
+                        finally
+                        {
+                            Interlocked.Exchange(ref _isCleaning, 0);
+                        }
+                    }));
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _isCleaning, 0);
+                }
             });
         }
 
@@ -1170,7 +1390,6 @@ namespace RamOPT
                     Verb = "runas"
                 };
                 Process.Start(psi);
-                // Release mutex ONLY after elevation succeeds (the new instance retries mutex for 2.5s via --restart)
                 Program.ReleaseSingleInstanceMutex();
                 ExitApplication();
             }
@@ -1184,15 +1403,32 @@ namespace RamOPT
 
         private void RegisterGlobalHotkey()
         {
-            if (_settings.EnableGlobalHotkey)
+            if (_settings.EnableGlobalHotkey && IsHandleCreated)
             {
-                NativeMethods.RegisterHotKey(Handle, HOTKEY_ID, NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT, 0x52);
+                bool ok = NativeMethods.RegisterHotKey(Handle, HOTKEY_ID,
+                    NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, 0x52);
+                if (!ok && _consoleLog != null)
+                {
+                    _consoleLog.AppendLine("WARN :: atalho [Ctrl+Alt+R] ja esta em uso por outro app", Theme.AmberWarn);
+                }
             }
         }
 
         private void UnregisterGlobalHotkey()
         {
-            NativeMethods.UnregisterHotKey(Handle, HOTKEY_ID);
+            if (IsHandleCreated)
+            {
+                NativeMethods.UnregisterHotKey(Handle, HOTKEY_ID);
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (_settings != null && _settings.EnableGlobalHotkey)
+            {
+                RegisterGlobalHotkey();
+            }
         }
 
         protected override void WndProc(ref Message m)
@@ -1220,6 +1456,14 @@ namespace RamOPT
                 e.Cancel = true;
                 HideToTray(false);
                 return;
+            }
+
+            Interlocked.Exchange(ref _isClosing, 1);
+
+            if (_fgHookHandle != IntPtr.Zero)
+            {
+                NativeMethods.UnhookWinEvent(_fgHookHandle);
+                _fgHookHandle = IntPtr.Zero;
             }
 
             UnregisterGlobalHotkey();
@@ -1250,17 +1494,14 @@ namespace RamOPT
                 _currentTrayIcon = null;
             }
 
-            if (_currentTrayHIcon != IntPtr.Zero)
-            {
-                NativeMethods.DestroyIcon(_currentTrayHIcon);
-                _currentTrayHIcon = IntPtr.Zero;
-            }
-
             if (_termTip != null)
             {
                 _termTip.Dispose();
                 _termTip = null;
             }
+
+            GameDetector.Cleanup();
+            MemoryEngine.Cleanup();
 
             base.OnFormClosing(e);
         }

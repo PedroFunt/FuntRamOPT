@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
 
@@ -37,32 +37,31 @@ namespace RamOPT
             public bool IsChecked { get; set; }
         }
 
-        public ExceptionsForm(AppSettings settings)
+        public ExceptionsForm(AppSettings settings, Icon parentIcon = null)
         {
             _settings = settings;
 
-            InitializeWindow();
+            InitializeWindow(parentIcon);
             InitializeComponents();
             LoadApplications();
         }
 
-        private void InitializeWindow()
+        private void InitializeWindow(Icon parentIcon)
         {
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterParent;
             Size = new Size(700, 580);
+            MaximumSize = Size;
+            MaximizeBox = false;
             BackColor = Theme.BgMain;
             ForeColor = Theme.GreenText;
             ShowInTaskbar = false;
             DoubleBuffered = true;
 
-            try
+            if (parentIcon != null)
             {
-                Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                if (exeIcon != null)
-                    this.Icon = exeIcon;
+                this.Icon = parentIcon;
             }
-            catch { }
 
             try
             {
@@ -87,7 +86,6 @@ namespace RamOPT
         {
             _termTip = TerminalTooltip.Create();
 
-            // --- HEADER ---
             _headerPanel = new Panel
             {
                 Location = new Point(1, 1),
@@ -104,7 +102,7 @@ namespace RamOPT
                 if (e.Button == MouseButtons.Left)
                 {
                     NativeMethods.ReleaseCapture();
-                    NativeMethods.SendMessage(Handle, NativeMethods.WM_NCLBUTTONDOWN, NativeMethods.HTCAPTION, 0);
+                    NativeMethods.SendMessage(Handle, NativeMethods.WM_NCLBUTTONDOWN, (IntPtr)NativeMethods.HTCAPTION, IntPtr.Zero);
                 }
             };
             _headerPanel.MouseDown += dragHandler;
@@ -146,7 +144,6 @@ namespace RamOPT
             _headerPanel.Controls.Add(_lblSubtitle);
             _headerPanel.Controls.Add(_btnClose);
 
-            // --- INFO BANNER ---
             _panelInfo = new Panel
             {
                 Location = new Point(18, 68),
@@ -163,7 +160,7 @@ namespace RamOPT
 
             _lblInfo = new Label
             {
-                Text = "> INFO: Modo Gamer blinda jogos abertos automaticamente mesmo fora desta lista.",
+                Text = "> INFO: Modo Gamer e Audio Shield blindam jogos e chamadas automaticamente.",
                 Font = Theme.FontSub,
                 ForeColor = Theme.GreenSoft,
                 Location = new Point(10, 9),
@@ -171,7 +168,6 @@ namespace RamOPT
             };
             _panelInfo.Controls.Add(_lblInfo);
 
-            // --- SEARCH BOX ---
             Label lblSearch = new Label
             {
                 Text = "FILTER>",
@@ -193,7 +189,6 @@ namespace RamOPT
             _txtSearch.TextChanged += (s, e) => ApplyFilter();
             _termTip.SetToolTip(_txtSearch, "Digite parte do nome ou caminho do .exe para filtrar a lista instantaneamente.");
 
-            // --- LIST VIEW ---
             _listView = new ListView
             {
                 Location = new Point(18, 144),
@@ -208,15 +203,25 @@ namespace RamOPT
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = Theme.FontConsole
             };
+            // Enable DoubleBuffered on ListView to eliminate scroll/filter flicker
+            try
+            {
+                typeof(Control).GetProperty("DoubleBuffered", BindingFlags.NonPublic | BindingFlags.Instance)
+                    .SetValue(_listView, true, null);
+            }
+            catch { }
+
+            _listView.HandleCreated += (s, e) =>
+            {
+                try { NativeMethods.SetWindowTheme(_listView.Handle, "DarkMode_Explorer", null); } catch { }
+            };
             _listView.Columns.Add("PROCESSO (.EXE)", 215);
             _listView.Columns.Add("STATUS", 115);
             _listView.Columns.Add("CAMINHO_EXECUTAVEL", 310);
             _listView.DrawColumnHeader += (s, e) =>
             {
                 using (SolidBrush bg = new SolidBrush(Theme.BgHeader))
-                {
                     e.Graphics.FillRectangle(bg, e.Bounds);
-                }
                 using (Pen border = new Pen(Theme.BorderDim, 1f))
                 {
                     e.Graphics.DrawLine(border, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
@@ -238,7 +243,6 @@ namespace RamOPT
                 }
             };
 
-            // --- BOTTOM BUTTONS ---
             int btnY = 520;
 
             _btnAddExe = CreateActionBtn("[+] ADICIONAR .EXE", new Point(18, btnY), new Size(165, 38), false);
@@ -253,6 +257,7 @@ namespace RamOPT
             _btnCancel = CreateActionBtn("[CANCELAR]", new Point(Width - 260, btnY), new Size(105, 38), false);
             _btnCancel.ForeColor = Theme.GreenMuted;
             _btnCancel.Click += (s, e) => Close();
+            CancelButton = _btnCancel;
 
             _btnSave = CreateActionBtn(">> SALVAR", new Point(Width - 145, btnY), new Size(127, 38), true);
             _btnSave.Click += (s, e) => SaveAndClose();
@@ -318,7 +323,6 @@ namespace RamOPT
             _allItems.Clear();
             Dictionary<string, AppItem> map = new Dictionary<string, AppItem>(StringComparer.OrdinalIgnoreCase);
 
-            // 1. Saved exceptions first
             if (_settings.CustomExceptions != null)
             {
                 foreach (string saved in _settings.CustomExceptions)
@@ -327,15 +331,15 @@ namespace RamOPT
                     string name = Path.GetFileName(saved.Trim());
                     if (string.IsNullOrEmpty(name)) continue;
                     if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    {
                         name = name + ".exe";
-                    }
+
                     if (!map.ContainsKey(name))
                     {
+                        bool hasPath = saved.IndexOf('\\') >= 0 || saved.IndexOf('/') >= 0;
                         map[name] = new AppItem
                         {
                             Name = name,
-                            Path = File.Exists(saved) ? saved : "[SALVO EM CONFIG]",
+                            Path = hasPath ? saved : "[SALVO EM CONFIG]",
                             IsRunning = false,
                             IsChecked = true
                         };
@@ -343,65 +347,48 @@ namespace RamOPT
                 }
             }
 
-            // 2. Discover running processes using fast QueryFullProcessImageName (zero MainModule stalls!)
             try
             {
                 ExceptionMatcher matcher = _settings.CreateMatcher();
                 StringBuilder pathBuf = new StringBuilder(520);
-                Process[] procs = Process.GetProcesses();
+                List<ProcessSnapshotEntry> procs = GameDetector.CaptureProcessSnapshot();
 
-                foreach (Process p in procs)
+                for (int i = 0; i < procs.Count; i++)
                 {
-                    try
+                    ProcessSnapshotEntry p = procs[i];
+                    if (p.Pid <= 4 || string.IsNullOrEmpty(p.Name)) continue;
+
+                    if (p.Name.Equals("svchost", StringComparison.OrdinalIgnoreCase) ||
+                        p.Name.Equals("smss", StringComparison.OrdinalIgnoreCase) ||
+                        p.Name.Equals("csrss", StringComparison.OrdinalIgnoreCase) ||
+                        p.Name.Equals("wininit", StringComparison.OrdinalIgnoreCase) ||
+                        p.Name.Equals("services", StringComparison.OrdinalIgnoreCase) ||
+                        p.Name.Equals("lsass", StringComparison.OrdinalIgnoreCase) ||
+                        p.Name.Equals("fontdrvhost", StringComparison.OrdinalIgnoreCase) ||
+                        p.Name.Equals("sihost", StringComparison.OrdinalIgnoreCase))
                     {
-                        int pid = p.Id;
-                        if (pid <= 4) continue;
-
-                        string pName = p.ProcessName;
-                        if (string.IsNullOrEmpty(pName)) continue;
-
-                        if (pName.Equals("System", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("Idle", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("Registry", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("smss", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("csrss", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("wininit", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("services", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("lsass", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("svchost", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("fontdrvhost", StringComparison.OrdinalIgnoreCase) ||
-                            pName.Equals("sihost", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        string exeName = pName + ".exe";
-                        string fullPath = MemoryEngine.QueryProcessPathFast(pid, pathBuf) ?? "";
-
-                        if (map.ContainsKey(exeName))
-                        {
-                            map[exeName].IsRunning = true;
-                            if (!string.IsNullOrEmpty(fullPath))
-                            {
-                                map[exeName].Path = fullPath;
-                            }
-                        }
-                        else
-                        {
-                            bool isExcept = matcher.MatchesName(pName) || matcher.MatchesPath(fullPath);
-                            map[exeName] = new AppItem
-                            {
-                                Name = exeName,
-                                Path = string.IsNullOrEmpty(fullPath) ? "[PROCESSO ATIVO]" : fullPath,
-                                IsRunning = true,
-                                IsChecked = isExcept
-                            };
-                        }
+                        continue;
                     }
-                    catch { }
-                    finally
+
+                    string exeName = p.Name + ".exe";
+                    string fullPath = MemoryEngine.QueryProcessPathFast(p.Pid, pathBuf) ?? "";
+
+                    if (map.ContainsKey(exeName))
                     {
-                        try { p.Dispose(); } catch { }
+                        map[exeName].IsRunning = true;
+                        if (!string.IsNullOrEmpty(fullPath))
+                            map[exeName].Path = fullPath;
+                    }
+                    else
+                    {
+                        bool isExcept = matcher.MatchesName(p.Name) || matcher.MatchesPath(fullPath);
+                        map[exeName] = new AppItem
+                        {
+                            Name = exeName,
+                            Path = string.IsNullOrEmpty(fullPath) ? "[PROCESSO ATIVO]" : fullPath,
+                            IsRunning = true,
+                            IsChecked = isExcept
+                        };
                     }
                 }
             }
@@ -411,10 +398,8 @@ namespace RamOPT
 
             _allItems.Sort((a, b) =>
             {
-                if (a.IsChecked != b.IsChecked)
-                    return a.IsChecked ? -1 : 1;
-                if (a.IsRunning != b.IsRunning)
-                    return a.IsRunning ? -1 : 1;
+                if (a.IsChecked != b.IsChecked) return a.IsChecked ? -1 : 1;
+                if (a.IsRunning != b.IsRunning) return a.IsRunning ? -1 : 1;
                 return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
             });
 
@@ -444,12 +429,9 @@ namespace RamOPT
                 lvi.SubItems.Add(item.IsRunning ? "[ATIVO]" : "[SALVO]");
                 lvi.SubItems.Add(item.Path);
 
-                if (item.IsChecked)
-                    lvi.ForeColor = Theme.GreenPrimary;
-                else if (item.IsRunning)
-                    lvi.ForeColor = Theme.GreenText;
-                else
-                    lvi.ForeColor = Theme.GreenMuted;
+                if (item.IsChecked) lvi.ForeColor = Theme.GreenPrimary;
+                else if (item.IsRunning) lvi.ForeColor = Theme.GreenText;
+                else lvi.ForeColor = Theme.GreenMuted;
 
                 _listView.Items.Add(lvi);
             }
@@ -516,10 +498,15 @@ namespace RamOPT
             {
                 if (item.IsChecked)
                 {
-                    if (!string.IsNullOrEmpty(item.Path) && File.Exists(item.Path))
+                    if (!string.IsNullOrEmpty(item.Path) &&
+                        !item.Path.StartsWith("[", StringComparison.Ordinal))
+                    {
                         selected.Add(item.Path);
+                    }
                     else
+                    {
                         selected.Add(item.Name);
+                    }
                 }
             }
 

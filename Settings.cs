@@ -32,16 +32,8 @@ namespace RamOPT
                 bool looksLikePath = item.IndexOf('\\') >= 0 || item.IndexOf('/') >= 0;
                 if (looksLikePath)
                 {
+                    // Full-path rules stay path-scoped so they don't over-match unrelated executables with the same filename!
                     _fullPaths.Add(item);
-                    try
-                    {
-                        string fileName = Path.GetFileName(item);
-                        if (!string.IsNullOrEmpty(fileName))
-                        {
-                            AddNormalizedName(fileName);
-                        }
-                    }
-                    catch { }
                 }
                 else
                 {
@@ -97,9 +89,13 @@ namespace RamOPT
     public class AppSettings
     {
         public bool ProtectGames { get; set; }
+        public bool AudioShieldEnabled { get; set; }
         public bool ShowDetectedGames { get; set; }
+        public string CleanProfileName { get; set; } // "GAMER", "BALANCED", "DEEP"
         public bool AutoCleanEnabled { get; set; }
         public int AutoCleanThreshold { get; set; }
+        public int StandbyTriggerFreeMB { get; set; }
+        public int StandbyTriggerSizeMB { get; set; }
         public bool TimerCleanEnabled { get; set; }
         public int TimerCleanValue { get; set; }
         public string TimerCleanUnit { get; set; } // "MIN" or "SEG"
@@ -109,13 +105,35 @@ namespace RamOPT
         public bool EnableGlobalHotkey { get; set; }
         public bool ShowNotificationOnClean { get; set; }
         public List<string> CustomExceptions { get; set; }
+        public List<string> CustomNonGames { get; set; }
 
         public AppSettings()
         {
             ProtectGames = true;
+            AudioShieldEnabled = true;
             ShowDetectedGames = false;
+            CleanProfileName = "BALANCED";
             AutoCleanEnabled = true;
             AutoCleanThreshold = 80;
+
+            // Auto-scale sensible ISLC-style Standby thresholds based on installed RAM
+            int defaultFreeMb = 1536;
+            int defaultStandbyMb = 1536;
+            try
+            {
+                NativeMethods.MEMORYSTATUSEX mem = new NativeMethods.MEMORYSTATUSEX();
+                mem.dwLength = NativeMethods.SizeOfMemoryStatusEx;
+                if (NativeMethods.GlobalMemoryStatusEx(ref mem))
+                {
+                    double totalGB = mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
+                    if (totalGB <= 9.0) { defaultFreeMb = 1024; defaultStandbyMb = 1024; }
+                    else if (totalGB >= 28.0) { defaultFreeMb = 3072; defaultStandbyMb = 3072; }
+                }
+            }
+            catch { }
+
+            StandbyTriggerFreeMB = defaultFreeMb;
+            StandbyTriggerSizeMB = defaultStandbyMb;
             TimerCleanEnabled = false;
             TimerCleanValue = 5;
             TimerCleanUnit = "MIN";
@@ -125,6 +143,24 @@ namespace RamOPT
             EnableGlobalHotkey = true;
             ShowNotificationOnClean = true;
             CustomExceptions = new List<string>();
+            CustomNonGames = new List<string>();
+        }
+
+        public CleanProfile GetCleanProfile()
+        {
+            if (string.Equals(CleanProfileName, "GAMER", StringComparison.OrdinalIgnoreCase))
+                return CleanProfile.Gamer;
+            if (string.Equals(CleanProfileName, "DEEP", StringComparison.OrdinalIgnoreCase))
+                return CleanProfile.Deep;
+            return CleanProfile.Balanced;
+        }
+
+        public string GetNormalizedProfileName()
+        {
+            CleanProfile p = GetCleanProfile();
+            if (p == CleanProfile.Gamer) return "GAMER";
+            if (p == CleanProfile.Deep) return "DEEP";
+            return "BALANCED";
         }
 
         public int GetTimerIntervalSeconds()
@@ -134,7 +170,7 @@ namespace RamOPT
             {
                 return Math.Max(10, Math.Min(86400, TimerCleanValue));
             }
-            return Math.Max(1, Math.Min(1440, TimerCleanValue)) * 60;
+            return Math.Max(1, Math.Min(999, TimerCleanValue)) * 60;
         }
 
         public string GetNormalizedTimerUnit()
@@ -183,10 +219,9 @@ namespace RamOPT
                 {
                     string legacy = GetLegacyConfigPath();
                     if (File.Exists(legacy))
-                    {
                         path = legacy;
-                    }
                 }
+
                 if (File.Exists(path))
                 {
                     string[] lines = File.ReadAllLines(path);
@@ -204,12 +239,20 @@ namespace RamOPT
 
                         if (key.Equals("ProtectGames", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bVal))
                             settings.ProtectGames = bVal;
+                        else if (key.Equals("AudioShieldEnabled", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bVal))
+                            settings.AudioShieldEnabled = bVal;
                         else if (key.Equals("ShowDetectedGames", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bVal))
                             settings.ShowDetectedGames = bVal;
+                        else if (key.Equals("CleanProfileName", StringComparison.OrdinalIgnoreCase))
+                            settings.CleanProfileName = val.ToUpperInvariant();
                         else if (key.Equals("AutoCleanEnabled", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bVal))
                             settings.AutoCleanEnabled = bVal;
                         else if (key.Equals("AutoCleanThreshold", StringComparison.OrdinalIgnoreCase) && int.TryParse(val, out iVal))
-                            settings.AutoCleanThreshold = Math.Max(50, Math.Min(98, iVal));
+                            settings.AutoCleanThreshold = Math.Max(55, Math.Min(95, iVal));
+                        else if (key.Equals("StandbyTriggerFreeMB", StringComparison.OrdinalIgnoreCase) && int.TryParse(val, out iVal))
+                            settings.StandbyTriggerFreeMB = Math.Max(256, Math.Min(16384, iVal));
+                        else if (key.Equals("StandbyTriggerSizeMB", StringComparison.OrdinalIgnoreCase) && int.TryParse(val, out iVal))
+                            settings.StandbyTriggerSizeMB = Math.Max(256, Math.Min(32768, iVal));
                         else if (key.Equals("TimerCleanEnabled", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bVal))
                             settings.TimerCleanEnabled = bVal;
                         else if (key.Equals("TimerCleanValue", StringComparison.OrdinalIgnoreCase) && int.TryParse(val, out iVal))
@@ -228,32 +271,40 @@ namespace RamOPT
                             settings.ShowNotificationOnClean = bVal;
                         else if (key.Equals("CustomExceptions", StringComparison.OrdinalIgnoreCase))
                         {
-                            List<string> list = new List<string>();
-                            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                            string[] items = val.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
-                            foreach (string it in items)
-                            {
-                                string trimmed = it.Trim();
-                                if (!string.IsNullOrEmpty(trimmed) && seen.Add(trimmed))
-                                {
-                                    list.Add(trimmed);
-                                }
-                            }
-                            settings.CustomExceptions = list;
+                            settings.CustomExceptions = ParseDelimitedList(val);
+                        }
+                        else if (key.Equals("CustomNonGames", StringComparison.OrdinalIgnoreCase))
+                        {
+                            settings.CustomNonGames = ParseDelimitedList(val);
                         }
                     }
 
-                    // Enforce safe floor for seconds mode
+                    settings.CleanProfileName = settings.GetNormalizedProfileName();
                     if (settings.GetNormalizedTimerUnit() == "SEG" && settings.TimerCleanValue < 10)
                     {
                         settings.TimerCleanValue = 10;
                     }
                 }
             }
-            catch
-            {
-            }
+            catch { }
             return settings;
+        }
+
+        private static List<string> ParseDelimitedList(string val)
+        {
+            List<string> list = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            char sep = val.IndexOf('|') >= 0 ? '|' : ';'; // '|' avoids legal ';' in Windows paths; backward compatible with ';'
+            string[] items = val.Split(new char[] { sep }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string it in items)
+            {
+                string trimmed = it.Trim();
+                if (!string.IsNullOrEmpty(trimmed) && seen.Add(trimmed))
+                {
+                    list.Add(trimmed);
+                }
+            }
+            return list;
         }
 
         public void Save()
@@ -261,14 +312,21 @@ namespace RamOPT
             try
             {
                 string path = GetConfigPath();
-                string[] items = CustomExceptions != null ? CustomExceptions.ToArray() : new string[0];
-                using (StreamWriter sw = new StreamWriter(path, false))
+                string tmpPath = path + ".tmp";
+                string[] excItems = CustomExceptions != null ? CustomExceptions.ToArray() : new string[0];
+                string[] nonGameItems = CustomNonGames != null ? CustomNonGames.ToArray() : new string[0];
+
+                using (StreamWriter sw = new StreamWriter(tmpPath, false))
                 {
-                    sw.WriteLine("# RamOPT Settings");
+                    sw.WriteLine("# RamOPT v1.1 Settings");
                     sw.WriteLine("ProtectGames=" + ProtectGames);
+                    sw.WriteLine("AudioShieldEnabled=" + AudioShieldEnabled);
                     sw.WriteLine("ShowDetectedGames=" + ShowDetectedGames);
+                    sw.WriteLine("CleanProfileName=" + GetNormalizedProfileName());
                     sw.WriteLine("AutoCleanEnabled=" + AutoCleanEnabled);
                     sw.WriteLine("AutoCleanThreshold=" + AutoCleanThreshold);
+                    sw.WriteLine("StandbyTriggerFreeMB=" + StandbyTriggerFreeMB);
+                    sw.WriteLine("StandbyTriggerSizeMB=" + StandbyTriggerSizeMB);
                     sw.WriteLine("TimerCleanEnabled=" + TimerCleanEnabled);
                     sw.WriteLine("TimerCleanValue=" + TimerCleanValue);
                     sw.WriteLine("TimerCleanUnit=" + GetNormalizedTimerUnit());
@@ -277,12 +335,16 @@ namespace RamOPT
                     sw.WriteLine("StartMinimized=" + StartMinimized);
                     sw.WriteLine("EnableGlobalHotkey=" + EnableGlobalHotkey);
                     sw.WriteLine("ShowNotificationOnClean=" + ShowNotificationOnClean);
-                    sw.WriteLine("CustomExceptions=" + string.Join(";", items));
+                    sw.WriteLine("CustomExceptions=" + string.Join("|", excItems));
+                    sw.WriteLine("CustomNonGames=" + string.Join("|", nonGameItems));
                 }
+
+                // Atomic replace so a sudden crash/power loss never corrupts settings.ini
+                if (File.Exists(path))
+                    File.Delete(path);
+                File.Move(tmpPath, path);
             }
-            catch
-            {
-            }
+            catch { }
         }
     }
 }

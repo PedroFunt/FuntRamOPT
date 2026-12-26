@@ -1,8 +1,6 @@
 using System;
-using System.Diagnostics;
-using System.IO;
-using System.Security;
-using System.Text;
+using System.Reflection;
+using System.Security.Principal;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -10,8 +8,9 @@ namespace RamOPT
 {
     /// <summary>
     /// Manages launching RamOPT automatically at Windows login (minimized in the system tray).
-    /// - When elevated (Admin): registers a Scheduled Task via XML with HighestAvailable privileges,
-    ///   no battery restrictions, and no 72-hour execution timeout (no UAC prompt on boot!).
+    /// - When elevated (Admin): registers a Scheduled Task directly via native COM (Schedule.Service)
+    ///   with HighestAvailable privileges, current UserId, no battery restrictions, Normal priority,
+    ///   and no 72-hour timeout — avoiding schtasks.exe process spawning and AV/EDR false positives.
     /// - When non-elevated (Standard): registers in HKCU\...\Run with --minimized.
     /// </summary>
     public static class StartupManager
@@ -27,25 +26,35 @@ namespace RamOPT
 
             if (!enable)
             {
-                bool okTask = DeleteScheduledTask();
-                bool okReg = DeleteRegistryEntry();
+                bool taskExists = TaskExistsViaCom();
+                bool taskRemoved = !taskExists || DeleteTaskViaCom();
+                bool regRemoved = DeleteRegistryEntry();
+                if (taskExists && !taskRemoved)
+                {
+                    modeUsed = "ADMIN_REQUIRED";
+                    return false;
+                }
                 modeUsed = "REMOVED";
-                return okTask || okReg;
+                return taskRemoved || regRemoved;
             }
 
-            // Clean any stale registry entry first to avoid duplicate launches
-            DeleteRegistryEntry();
-
+            // Avoid duplicate boot launches if an elevated task already exists
             if (NativeMethods.IsAdministrator())
             {
-                if (CreateElevatedScheduledTask(exePath))
+                DeleteRegistryEntry();
+                if (CreateElevatedTaskViaCom(exePath))
                 {
                     modeUsed = "TASK_ROOT";
                     return true;
                 }
             }
+            else if (TaskExistsViaCom())
+            {
+                // Already scheduled with highest privileges; don't add duplicate HKCU entry
+                modeUsed = "TASK_ROOT";
+                return true;
+            }
 
-            // Fallback (or standard user mode): HKCU\Run
             if (CreateRegistryEntry(exePath))
             {
                 modeUsed = "HKCU_RUN";
@@ -61,138 +70,164 @@ namespace RamOPT
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegRunPath, false))
                 {
-                    if (key != null && key.GetValue(RegValueName) != null)
-                        return true;
-                }
-            }
-            catch { }
-
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo
-                {
-                    FileName = "schtasks.exe",
-                    Arguments = string.Format("/Query /TN \"{0}\"", TaskName),
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using (Process p = Process.Start(psi))
-                {
-                    if (p != null)
+                    if (key != null)
                     {
-                        p.WaitForExit(2000);
-                        if (p.ExitCode == 0)
+                        object val = key.GetValue(RegValueName);
+                        if (val != null && !string.IsNullOrEmpty(val.ToString()))
                             return true;
                     }
                 }
             }
             catch { }
 
-            return false;
+            return TaskExistsViaCom();
         }
 
-        private static bool CreateElevatedScheduledTask(string exePath)
+        private static bool TaskExistsViaCom()
         {
-            string xmlPath = null;
+            object svc = null;
+            object rootFolder = null;
+            object task = null;
             try
             {
-                string escapedExe = SecurityElement.Escape(exePath);
-                string xml =
-                    "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
-                    "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
-                    "  <RegistrationInfo>\r\n" +
-                    "    <Description>Inicia o RamOPT automaticamente na bandeja do sistema.</Description>\r\n" +
-                    "  </RegistrationInfo>\r\n" +
-                    "  <Triggers>\r\n" +
-                    "    <LogonTrigger>\r\n" +
-                    "      <Enabled>true</Enabled>\r\n" +
-                    "    </LogonTrigger>\r\n" +
-                    "  </Triggers>\r\n" +
-                    "  <Principals>\r\n" +
-                    "    <Principal id=\"Author\">\r\n" +
-                    "      <LogonType>InteractiveToken</LogonType>\r\n" +
-                    "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
-                    "    </Principal>\r\n" +
-                    "  </Principals>\r\n" +
-                    "  <Settings>\r\n" +
-                    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
-                    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
-                    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
-                    "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
-                    "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
-                    "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
-                    "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
-                    "    <Enabled>true</Enabled>\r\n" +
-                    "    <Hidden>false</Hidden>\r\n" +
-                    "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
-                    "    <Priority>7</Priority>\r\n" +
-                    "  </Settings>\r\n" +
-                    "  <Actions Context=\"Author\">\r\n" +
-                    "    <Exec>\r\n" +
-                    "      <Command>" + escapedExe + "</Command>\r\n" +
-                    "      <Arguments>--minimized</Arguments>\r\n" +
-                    "    </Exec>\r\n" +
-                    "  </Actions>\r\n" +
-                    "</Task>\r\n";
+                Type t = Type.GetTypeFromProgID("Schedule.Service");
+                if (t == null) return false;
 
-                xmlPath = Path.Combine(Path.GetTempPath(), "RamOPT_Task_" + Process.GetCurrentProcess().Id + ".xml");
-                File.WriteAllText(xmlPath, xml, Encoding.Unicode);
-
-                ProcessStartInfo psi = new ProcessStartInfo
-                {
-                    FileName = "schtasks.exe",
-                    Arguments = string.Format("/Create /TN \"{0}\" /XML \"{1}\" /F", TaskName, xmlPath),
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using (Process p = Process.Start(psi))
-                {
-                    if (p != null)
-                    {
-                        p.WaitForExit(4000);
-                        return p.ExitCode == 0;
-                    }
-                }
+                svc = Activator.CreateInstance(t);
+                Invoke(svc, "Connect");
+                rootFolder = Invoke(svc, "GetFolder", "\\");
+                task = Invoke(rootFolder, "GetTask", TaskName);
+                return task != null;
             }
-            catch { }
+            catch
+            {
+                return false;
+            }
             finally
             {
-                if (!string.IsNullOrEmpty(xmlPath))
-                {
-                    try { File.Delete(xmlPath); } catch { }
-                }
+                ReleaseCom(task);
+                ReleaseCom(rootFolder);
+                ReleaseCom(svc);
             }
-            return false;
         }
 
-        private static bool DeleteScheduledTask()
+        private static bool CreateElevatedTaskViaCom(string exePath)
         {
+            object svc = null;
+            object rootFolder = null;
+            object taskDef = null;
+            object regInfo = null;
+            object principal = null;
+            object settings = null;
+            object triggers = null;
+            object trigger = null;
+            object actions = null;
+            object action = null;
+
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo
+                Type t = Type.GetTypeFromProgID("Schedule.Service");
+                if (t == null) return false;
+
+                svc = Activator.CreateInstance(t);
+                Invoke(svc, "Connect");
+                rootFolder = Invoke(svc, "GetFolder", "\\");
+                taskDef = Invoke(svc, "NewTask", 0);
+
+                regInfo = GetProp(taskDef, "RegistrationInfo");
+                SetProp(regInfo, "Description", "Inicia o RamOPT automaticamente na bandeja do sistema.");
+
+                string currentUser = null;
+                try
                 {
-                    FileName = "schtasks.exe",
-                    Arguments = string.Format("/Delete /TN \"{0}\" /F", TaskName),
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using (Process p = Process.Start(psi))
-                {
-                    if (p != null)
+                    using (WindowsIdentity id = WindowsIdentity.GetCurrent())
                     {
-                        p.WaitForExit(3000);
-                        return p.ExitCode == 0;
+                        currentUser = id.Name;
                     }
                 }
+                catch { }
+
+                principal = GetProp(taskDef, "Principal");
+                if (!string.IsNullOrEmpty(currentUser))
+                {
+                    SetProp(principal, "UserId", currentUser);
+                }
+                SetProp(principal, "LogonType", 3); // TASK_LOGON_INTERACTIVE_TOKEN
+                SetProp(principal, "RunLevel", 1);  // TASK_RUNLEVEL_HIGHEST
+
+                settings = GetProp(taskDef, "Settings");
+                SetProp(settings, "Enabled", true);
+                SetProp(settings, "DisallowStartIfOnBatteries", false);
+                SetProp(settings, "StopIfGoingOnBatteries", false);
+                SetProp(settings, "AllowHardTerminate", true);
+                SetProp(settings, "StartWhenAvailable", true);
+                SetProp(settings, "RunOnlyIfNetworkAvailable", false);
+                SetProp(settings, "ExecutionTimeLimit", "PT0S"); // No 72h kill limit!
+                SetProp(settings, "MultipleInstances", 2);       // TASK_INSTANCES_IGNORE_NEW
+                SetProp(settings, "Priority", 5);                // Normal priority (not Below Normal 7)
+
+                triggers = GetProp(taskDef, "Triggers");
+                trigger = Invoke(triggers, "Create", 9); // TASK_TRIGGER_LOGON = 9
+                if (!string.IsNullOrEmpty(currentUser))
+                {
+                    SetProp(trigger, "UserId", currentUser);
+                }
+                SetProp(trigger, "Enabled", true);
+
+                actions = GetProp(taskDef, "Actions");
+                action = Invoke(actions, "Create", 0); // TASK_ACTION_EXEC = 0
+                SetProp(action, "Path", exePath);
+                SetProp(action, "Arguments", "--minimized");
+
+                // TASK_CREATE_OR_UPDATE = 6, TASK_LOGON_INTERACTIVE_TOKEN = 3
+                object registered = Invoke(rootFolder, "RegisterTaskDefinition",
+                    TaskName, taskDef, 6, null, null, 3, null);
+                ReleaseCom(registered);
+                return true;
             }
-            catch { }
-            return false;
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                ReleaseCom(action);
+                ReleaseCom(actions);
+                ReleaseCom(trigger);
+                ReleaseCom(triggers);
+                ReleaseCom(settings);
+                ReleaseCom(principal);
+                ReleaseCom(regInfo);
+                ReleaseCom(taskDef);
+                ReleaseCom(rootFolder);
+                ReleaseCom(svc);
+            }
+        }
+
+        private static bool DeleteTaskViaCom()
+        {
+            object svc = null;
+            object rootFolder = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Schedule.Service");
+                if (t == null) return false;
+
+                svc = Activator.CreateInstance(t);
+                Invoke(svc, "Connect");
+                rootFolder = Invoke(svc, "GetFolder", "\\");
+                Invoke(rootFolder, "DeleteTask", TaskName, 0);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                ReleaseCom(rootFolder);
+                ReleaseCom(svc);
+            }
         }
 
         private static bool CreateRegistryEntry(string exePath)
@@ -227,6 +262,29 @@ namespace RamOPT
             }
             catch { }
             return false;
+        }
+
+        private static object Invoke(object target, string method, params object[] args)
+        {
+            return target.GetType().InvokeMember(method, BindingFlags.InvokeMethod, null, target, args);
+        }
+
+        private static object GetProp(object target, string prop)
+        {
+            return target.GetType().InvokeMember(prop, BindingFlags.GetProperty, null, target, null);
+        }
+
+        private static void SetProp(object target, string prop, object val)
+        {
+            target.GetType().InvokeMember(prop, BindingFlags.SetProperty, null, target, new object[] { val });
+        }
+
+        private static void ReleaseCom(object obj)
+        {
+            if (obj != null)
+            {
+                try { System.Runtime.InteropServices.Marshal.ReleaseComObject(obj); } catch { }
+            }
         }
     }
 }

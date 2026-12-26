@@ -7,10 +7,10 @@ namespace RamOPT
 {
     public static class NativeMethods
     {
-        #region Memory Management APIs
+        #region Memory Management & NT Kernel APIs
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-        public class MEMORYSTATUSEX
+        public struct MEMORYSTATUSEX
         {
             public uint dwLength;
             public uint dwMemoryLoad;
@@ -21,12 +21,9 @@ namespace RamOPT
             public ulong ullTotalVirtual;
             public ulong ullAvailVirtual;
             public ulong ullAvailExtendedVirtual;
-
-            public MEMORYSTATUSEX()
-            {
-                this.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
-            }
         }
+
+        public static readonly uint SizeOfMemoryStatusEx = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PERFORMANCE_INFORMATION
@@ -47,6 +44,39 @@ namespace RamOPT
             public uint ThreadCount;
         }
 
+        public static readonly uint SizeOfPerformanceInfo = (uint)Marshal.SizeOf(typeof(PERFORMANCE_INFORMATION));
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_MEMORY_LIST_INFORMATION
+        {
+            public UIntPtr ZeroPageCount;
+            public UIntPtr FreePageCount;
+            public UIntPtr ModifiedPageCount;
+            public UIntPtr ModifiedNoWritePageCount;
+            public UIntPtr BadPageCount;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+            public UIntPtr[] PageCountByPriority;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+            public UIntPtr[] RepurposedPagesByPriority;
+            public UIntPtr ModifiedPageCountPageFile;
+        }
+
+        public static readonly int SizeOfSystemMemoryListInfo = Marshal.SizeOf(typeof(SYSTEM_MEMORY_LIST_INFORMATION));
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_FILECACHE_INFORMATION
+        {
+            public IntPtr CurrentSize;
+            public IntPtr PeakSize;
+            public uint PageFaultCount;
+            public IntPtr MinimumWorkingSet;
+            public IntPtr MaximumWorkingSet;
+            public IntPtr CurrentSizeIncludingTransitionInPages;
+            public IntPtr PeakSizeIncludingTransitionInPages;
+            public uint TransitionRePurposeCount;
+            public uint Flags;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         public struct FILETIME
         {
@@ -61,7 +91,7 @@ namespace RamOPT
 
         [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+        public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
         [DllImport("psapi.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -71,18 +101,11 @@ namespace RamOPT
         public static extern int EmptyWorkingSet(IntPtr hwProc);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME lpCreationTime, out FILETIME lpExitTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
 
         [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
@@ -93,10 +116,19 @@ namespace RamOPT
         public const uint PROCESS_SET_QUOTA = 0x0100;
         public const uint PROCESS_QUERY_INFORMATION = 0x0400;
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-        public const uint PROCESS_ALL_ACCESS = 0x1F0FFF;
+
+        [DllImport("ntdll.dll", SetLastError = false)]
+        public static extern uint NtQuerySystemInformation(int InfoClass, IntPtr Info, int Length, out int ReturnLength);
 
         [DllImport("ntdll.dll", SetLastError = false)]
         public static extern uint NtSetSystemInformation(int InfoClass, IntPtr Info, int Length);
+
+        public const int SystemProcessInformation = 5;
+        public const int SystemFileCacheInformation = 21;
+        public const int SystemMemoryListInformation = 80;
+        public const int SystemCombinePhysicalMemoryInformation = 130;
+
+        public const uint STATUS_INFO_LENGTH_MISMATCH = 0xC0000004;
 
         public enum SYSTEM_MEMORY_LIST_COMMAND
         {
@@ -109,9 +141,6 @@ namespace RamOPT
             MemoryCommandMax = 6
         }
 
-        public const int SystemMemoryListInformation = 80;
-        public const int SystemCombinePhysicalMemoryInformation = 130;
-
         [StructLayout(LayoutKind.Sequential)]
         public struct MEMORY_COMBINE_INFORMATION_EX
         {
@@ -122,7 +151,7 @@ namespace RamOPT
 
         #endregion
 
-        #region GPU Kernel (D3DKMT) & Fullscreen Detection APIs
+        #region GPU Kernel (D3DKMT) & Fullscreen / Window Detection APIs
 
         [StructLayout(LayoutKind.Sequential)]
         public struct LUID
@@ -163,7 +192,9 @@ namespace RamOPT
         [DllImport("gdi32.dll")]
         public static extern int D3DKMTQueryStatistics(IntPtr pData);
 
+        public const int D3DKMT_QUERYSTATISTICS_ADAPTER = 0;
         public const int D3DKMT_QUERYSTATISTICS_PROCESS = 1;
+        public const int D3DKMT_QUERYSTATISTICS_SEGMENT = 3;
         public const int D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT = 4;
         public const int D3DKMT_QUERYSTATISTICS_PROCESS_NODE = 6;
 
@@ -189,13 +220,57 @@ namespace RamOPT
             public uint dwFlags;
         }
 
+        public delegate void WinEventDelegate(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(
+            uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+        public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+        public const int GWL_STYLE = -16;
+        public const int GWL_EXSTYLE = -20;
+        public const long WS_CAPTION = 0x00C00000L;
+        public const long WS_EX_TRANSPARENT = 0x00000020L;
+        public const long WS_EX_TOOLWINDOW = 0x00000080L;
+        public const long WS_EX_NOACTIVATE = 0x08000000L;
 
         [DllImport("user32.dll")]
         public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
@@ -281,7 +356,7 @@ namespace RamOPT
 
         #endregion
 
-        #region User32 & DWM UI APIs
+        #region User32, UxTheme & DWM UI APIs
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -301,7 +376,7 @@ namespace RamOPT
         public static extern bool ReleaseCapture();
 
         [DllImport("user32.dll")]
-        public static extern int SendMessage(IntPtr hWnd, int Msg, int wParam, int lParam);
+        public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         public static extern int RegisterWindowMessage(string lpString);
@@ -310,6 +385,11 @@ namespace RamOPT
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr pChangeFilterStruct);
+
+        public const uint MSGFLT_ALLOW = 1;
         public static readonly IntPtr HWND_BROADCAST = (IntPtr)0xFFFF;
 
         public const int WM_NCLBUTTONDOWN = 0xA1;
@@ -325,14 +405,25 @@ namespace RamOPT
         public const uint MOD_ALT = 0x0001;
         public const uint MOD_CONTROL = 0x0002;
         public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_NOREPEAT = 0x4000;
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        public const int DWMWA_CLOAKED = 14;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         public const int DWMWCP_DONOTROUND = 1;
-        public const int DWMWCP_ROUND = 2;
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        public static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
 
         #endregion
     }

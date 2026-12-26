@@ -148,6 +148,18 @@ namespace RamOPT
         }
     }
 
+    public class DoubleBufferedPanel : Panel
+    {
+        public DoubleBufferedPanel()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+        }
+    }
+
     public class TerminalRamMonitor : Control
     {
         private float _currentPercent = 0f;
@@ -155,10 +167,24 @@ namespace RamOPT
         private string _usedText = "0.00 GB";
         private string _freeText = "0.00 GB";
         private string _totalText = "0.00 GB";
-        private string _cacheText = "0.00 GB";
+        private string _standbyText = "0.00 GB";
         private readonly Queue<float> _history = new Queue<float>();
         private const int MaxHistory = 50;
         private System.Windows.Forms.Timer _animTimer;
+
+        // Cached GDI+ brushes/pens (eliminates ~1,600 allocations/sec at 40 FPS!)
+        private readonly SolidBrush _brBgConsole = new SolidBrush(Theme.BgConsole);
+        private readonly SolidBrush _brSegOff = new SolidBrush(Color.FromArgb(13, 28, 16));
+        private readonly SolidBrush _brSegGreen = new SolidBrush(Theme.GreenPrimary);
+        private readonly SolidBrush _brSegAmber = new SolidBrush(Theme.AmberWarn);
+        private readonly SolidBrush _brSegRed = new SolidBrush(Theme.RedCrit);
+        private readonly SolidBrush _brMuted = new SolidBrush(Theme.GreenMuted);
+        private readonly SolidBrush _brDim = new SolidBrush(Theme.GreenDim);
+        private readonly SolidBrush _brText = new SolidBrush(Theme.GreenText);
+        private readonly SolidBrush _brSoft = new SolidBrush(Theme.GreenSoft);
+        private readonly Pen _penBorderDim = new Pen(Theme.BorderDim, 1f);
+        private readonly Pen _penDivider = new Pen(Color.FromArgb(18, 46, 24), 1f);
+        private readonly Pen _penGrid;
 
         public TerminalRamMonitor()
         {
@@ -167,16 +193,25 @@ namespace RamOPT
                      ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.ResizeRedraw, true);
 
-            Size = new Size(524, 194);
+            Size = new Size(524, 184);
             BackColor = Theme.BgPanel;
 
+            _penGrid = new Pen(Color.FromArgb(14, 34, 18), 1f);
+            _penGrid.DashStyle = DashStyle.Dot;
+
             _animTimer = new System.Windows.Forms.Timer();
-            _animTimer.Interval = 25;
+            _animTimer.Interval = 33; // Smooth 30 FPS
             _animTimer.Tick += (s, e) =>
             {
+                if (!Visible)
+                {
+                    _currentPercent = _targetPercent;
+                    _animTimer.Stop();
+                    return;
+                }
                 if (Math.Abs(_targetPercent - _currentPercent) > 0.35f)
                 {
-                    _currentPercent += (_targetPercent - _currentPercent) * 0.28f;
+                    _currentPercent += (_targetPercent - _currentPercent) * 0.30f;
                     Invalidate();
                 }
                 else
@@ -188,18 +223,23 @@ namespace RamOPT
             };
         }
 
-        public void UpdateValues(float percent, double usedGB, double freeGB, double totalGB, double cacheGB)
+        public void UpdateValues(float percent, double usedGB, double freeGB, double totalGB, double standbyGB)
         {
             float clamped = Math.Max(0f, Math.Min(100f, percent));
             _usedText = string.Format("{0,6:0.00} GB", usedGB);
             _freeText = string.Format("{0,6:0.00} GB", freeGB);
             _totalText = string.Format("{0,6:0.00} GB", totalGB);
-            _cacheText = string.Format("{0,6:0.00} GB", cacheGB);
+            _standbyText = string.Format("{0,6:0.00} GB", standbyGB);
 
             _history.Enqueue(clamped);
             while (_history.Count > MaxHistory)
-            {
                 _history.Dequeue();
+
+            if (!Visible)
+            {
+                _currentPercent = clamped;
+                _targetPercent = clamped;
+                return;
             }
 
             if (Math.Abs(_targetPercent - clamped) > 0.05f)
@@ -224,47 +264,32 @@ namespace RamOPT
 
             Rectangle outer = new Rectangle(0, 0, Width - 1, Height - 1);
             Color loadCol = Theme.GetLoadColor(_currentPercent);
+            SolidBrush loadBrush = _currentPercent >= 80f ? _brSegRed : (_currentPercent >= 60f ? _brSegAmber : _brSegGreen);
             string statusTag = _currentPercent >= 80f ? "[CRIT]" : (_currentPercent >= 60f ? "[WARN]" : "[LIVE]");
             Theme.DrawTerminalFrame(g, outer, "MEM_TELEMETRY", statusTag, Theme.BorderDim);
 
-            // Hero Percentage on left
             string pctStr = string.Format("{0:0}%", _currentPercent);
-            using (SolidBrush heroBrush = new SolidBrush(loadCol))
-            {
-                g.DrawString(pctStr, Theme.FontHero, heroBrush, 16, 26);
-            }
-            using (SolidBrush dimBrush = new SolidBrush(Theme.GreenMuted))
-            {
-                g.DrawString("RAM_LOAD_FACTOR", Theme.FontStatLabel, dimBrush, 20, 82);
-            }
+            g.DrawString(pctStr, Theme.FontHero, loadBrush, 16, 24);
+            g.DrawString("RAM_LOAD_FACTOR", Theme.FontStatLabel, _brMuted, 20, 80);
 
-            // Right side monospace telemetry table
             int tblX = 215;
-            int tblY = 28;
+            int tblY = 27;
             int rowH = 16;
-            DrawKvLine(g, tblX, tblY, "USED ", _usedText, Theme.GreenText);
-            DrawKvLine(g, tblX, tblY + rowH, "FREE ", _freeText, Theme.GreenPrimary);
-            DrawKvLine(g, tblX, tblY + rowH * 2, "TOTAL", _totalText, Theme.GreenSoft);
-            DrawKvLine(g, tblX, tblY + rowH * 3, "CACHE", _cacheText, Theme.AmberWarn);
+            DrawKvLine(g, tblX, tblY, "USED ", _usedText, _brText);
+            DrawKvLine(g, tblX, tblY + rowH, "FREE ", _freeText, _brSegGreen);
+            DrawKvLine(g, tblX, tblY + rowH * 2, "TOTAL", _totalText, _brSoft);
+            DrawKvLine(g, tblX, tblY + rowH * 3, "STDBY", _standbyText, _brSegAmber);
 
-            // Vertical divider between hero & table
-            using (Pen divPen = new Pen(Color.FromArgb(18, 46, 24), 1f))
-            {
-                g.DrawLine(divPen, 198, 28, 198, 92);
-            }
+            g.DrawLine(_penDivider, 198, 27, 198, 90);
 
-            // Segmented LED/ASCII bar graph
+            // Segmented LED/ASCII bar graph (zero allocations in loop!)
             int barX = 16;
-            int barY = 104;
+            int barY = 100;
             int barW = Width - 32;
             int barH = 16;
 
-            using (SolidBrush barBg = new SolidBrush(Theme.BgConsole))
-            using (Pen barBorder = new Pen(Theme.BorderDim, 1f))
-            {
-                g.FillRectangle(barBg, barX, barY, barW, barH);
-                g.DrawRectangle(barBorder, barX, barY, barW, barH);
-            }
+            g.FillRectangle(_brBgConsole, barX, barY, barW, barH);
+            g.DrawRectangle(_penBorderDim, barX, barY, barW, barH);
 
             int segments = 40;
             int innerX = barX + 4;
@@ -276,49 +301,30 @@ namespace RamOPT
             for (int i = 0; i < segments; i++)
             {
                 int sx = innerX + (int)(i * segStep);
-                bool active = i < filledCount;
-                Color segCol;
-                if (!active)
-                {
-                    segCol = Color.FromArgb(13, 28, 16);
-                }
+                SolidBrush sb;
+                if (i >= filledCount)
+                    sb = _brSegOff;
                 else
                 {
                     float frac = (float)(i + 1) / segments;
-                    if (frac > 0.80f) segCol = Theme.RedCrit;
-                    else if (frac > 0.60f) segCol = Theme.AmberWarn;
-                    else segCol = Theme.GreenPrimary;
+                    sb = frac > 0.80f ? _brSegRed : (frac > 0.60f ? _brSegAmber : _brSegGreen);
                 }
-
-                using (SolidBrush sb = new SolidBrush(segCol))
-                {
-                    g.FillRectangle(sb, sx, barY + 3, segW, barH - 6);
-                }
+                g.FillRectangle(sb, sx, barY + 3, segW, barH - 6);
             }
 
             // Oscilloscope / Sparkline History Graph
             int gx = 16;
-            int gy = 128;
+            int gy = 123;
             int gw = Width - 32;
-            int gh = 54;
+            int gh = Math.Max(40, Height - gy - 8);
 
-            using (SolidBrush gBg = new SolidBrush(Theme.BgConsole))
-            using (Pen gBorder = new Pen(Theme.BorderDim, 1f))
-            {
-                g.FillRectangle(gBg, gx, gy, gw, gh);
-                g.DrawRectangle(gBorder, gx, gy, gw, gh);
-            }
+            g.FillRectangle(_brBgConsole, gx, gy, gw, gh);
+            g.DrawRectangle(_penBorderDim, gx, gy, gw, gh);
 
-            // Subtle grid lines (25%, 50%, 75%)
-            using (Pen gridPen = new Pen(Color.FromArgb(14, 34, 18), 1f))
-            {
-                gridPen.DashStyle = DashStyle.Dot;
-                g.DrawLine(gridPen, gx + 1, gy + gh / 4, gx + gw - 1, gy + gh / 4);
-                g.DrawLine(gridPen, gx + 1, gy + gh / 2, gx + gw - 1, gy + gh / 2);
-                g.DrawLine(gridPen, gx + 1, gy + (gh * 3) / 4, gx + gw - 1, gy + (gh * 3) / 4);
-            }
+            g.DrawLine(_penGrid, gx + 1, gy + gh / 4, gx + gw - 1, gy + gh / 4);
+            g.DrawLine(_penGrid, gx + 1, gy + gh / 2, gx + gw - 1, gy + gh / 2);
+            g.DrawLine(_penGrid, gx + 1, gy + (gh * 3) / 4, gx + gw - 1, gy + (gh * 3) / 4);
 
-            // Plot waveform
             if (_history.Count >= 2)
             {
                 float[] pts = _history.ToArray();
@@ -335,55 +341,49 @@ namespace RamOPT
 
                 g.SmoothingMode = SmoothingMode.AntiAlias;
 
-                // Translucent green fill under curve
                 PointF[] poly = new PointF[linePts.Length + 2];
                 Array.Copy(linePts, poly, linePts.Length);
                 poly[linePts.Length] = new PointF(linePts[linePts.Length - 1].X, gy + gh - 1);
                 poly[linePts.Length + 1] = new PointF(linePts[0].X, gy + gh - 1);
 
                 using (SolidBrush fillBrush = new SolidBrush(Color.FromArgb(32, loadCol.R, loadCol.G, loadCol.B)))
-                {
                     g.FillPolygon(fillBrush, poly);
-                }
 
                 using (Pen linePen = new Pen(loadCol, 1.5f))
-                {
                     g.DrawLines(linePen, linePts);
-                }
 
-                // Live endpoint dot
                 PointF last = linePts[linePts.Length - 1];
-                using (SolidBrush dot = new SolidBrush(Theme.GreenText))
-                {
-                    g.FillRectangle(dot, last.X - 2, last.Y - 2, 4, 4);
-                }
+                g.FillRectangle(_brText, last.X - 2, last.Y - 2, 4, 4);
 
                 g.SmoothingMode = SmoothingMode.None;
             }
 
-            using (SolidBrush lblBrush = new SolidBrush(Theme.GreenDim))
-            {
-                g.DrawString("RAM_HISTORY_SCOPE [75s]", Theme.FontStatSub, lblBrush, gx + 6, gy + 3);
-            }
+            g.DrawString("RAM_HISTORY_SCOPE [75s]", Theme.FontStatSub, _brDim, gx + 6, gy + 3);
         }
 
-        private void DrawKvLine(Graphics g, int x, int y, string key, string val, Color valColor)
+        private void DrawKvLine(Graphics g, int x, int y, string key, string val, SolidBrush valBrush)
         {
-            using (SolidBrush kb = new SolidBrush(Theme.GreenMuted))
-            using (SolidBrush vb = new SolidBrush(valColor))
-            {
-                g.DrawString(key + " :", Theme.FontRowBold, kb, x, y);
-                g.DrawString(val, Theme.FontRowBold, vb, x + 64, y);
-            }
+            g.DrawString(key + " :", Theme.FontRowBold, _brMuted, x, y);
+            g.DrawString(val, Theme.FontRowBold, valBrush, x + 64, y);
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _animTimer != null)
+            if (disposing)
             {
-                _animTimer.Stop();
-                _animTimer.Dispose();
-                _animTimer = null;
+                if (_animTimer != null) { _animTimer.Stop(); _animTimer.Dispose(); _animTimer = null; }
+                _brBgConsole.Dispose();
+                _brSegOff.Dispose();
+                _brSegGreen.Dispose();
+                _brSegAmber.Dispose();
+                _brSegRed.Dispose();
+                _brMuted.Dispose();
+                _brDim.Dispose();
+                _brText.Dispose();
+                _brSoft.Dispose();
+                _penBorderDim.Dispose();
+                _penDivider.Dispose();
+                _penGrid.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -699,11 +699,23 @@ namespace RamOPT
             SetStyle(ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.UserPaint |
                      ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.Selectable |
                      ControlStyles.ResizeRedraw, true);
 
+            TabStop = true;
             Cursor = Cursors.Hand;
             Font = Theme.FontRow;
-            Size = new Size(504, 34);
+            Size = new Size(504, 28);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                Checked = !Checked;
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
         }
 
         public void AttachHelpTip(ToolTip tip, string helpText)
@@ -748,7 +760,7 @@ namespace RamOPT
                 {
                     if (isOverQ)
                     {
-                        Point pt = new Point(_qRect.Right + 8, _qRect.Top - 8);
+                        Point pt = new Point(Math.Max(10, _qRect.Left - 320), _qRect.Top - 6);
                         _helpTip.Show(_helpText, this, pt, 15000);
                     }
                     else
@@ -968,8 +980,23 @@ namespace RamOPT
             _txtVal.TextChanged += (s, e) =>
             {
                 if (_updatingText) return;
+                // Sanitize pasted non-digit characters
+                string raw = _txtVal.Text;
+                System.Text.StringBuilder digits = new System.Text.StringBuilder(raw.Length);
+                for (int i = 0; i < raw.Length; i++)
+                {
+                    if (char.IsDigit(raw[i])) digits.Append(raw[i]);
+                }
+                string clean = digits.ToString();
+                if (clean != raw)
+                {
+                    _updatingText = true;
+                    _txtVal.Text = clean;
+                    _txtVal.SelectionStart = clean.Length;
+                    _updatingText = false;
+                }
                 int parsed;
-                if (int.TryParse(_txtVal.Text.Trim(), out parsed))
+                if (int.TryParse(clean, out parsed))
                 {
                     int minVal = _unit == "SEG" ? 10 : 1;
                     if (parsed >= minVal && parsed <= 999 && parsed != _value)
@@ -1060,7 +1087,7 @@ namespace RamOPT
                 {
                     if (isOverQ)
                     {
-                        _helpTip.Show(_helpText, this, new Point(_qRect.Right + 8, _qRect.Top - 8), 15000);
+                        _helpTip.Show(_helpText, this, new Point(Math.Max(10, _qRect.Left - 320), _qRect.Top - 6), 15000);
                     }
                     else
                     {
